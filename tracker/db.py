@@ -128,6 +128,36 @@ class Store:
                 cd_cash_egp   REAL NOT NULL DEFAULT 0,
                 usd_total_egp REAL NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS zakat_payments (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                cycle_hijri INTEGER NOT NULL,
+                date        TEXT    NOT NULL,
+                amount      REAL    NOT NULL CHECK (amount > 0),
+                currency    TEXT    NOT NULL DEFAULT 'EGP',
+                fx_rate     REAL    NOT NULL DEFAULT 1.0 CHECK (fx_rate > 0),
+                amount_egp  REAL    NOT NULL CHECK (amount_egp > 0),
+                category    TEXT    NOT NULL DEFAULT 'General',
+                recipient   TEXT    NOT NULL DEFAULT '',
+                notes       TEXT    NOT NULL DEFAULT '',
+                created_at  TEXT    NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS zakat_assessments (
+                cycle_hijri       INTEGER PRIMARY KEY,
+                ramadan_date      TEXT    NOT NULL,
+                locked_date       TEXT    NOT NULL,
+                nisab_egp         REAL    NOT NULL DEFAULT 0,
+                gross_egp         REAL    NOT NULL DEFAULT 0,
+                debt_egp          REAL    NOT NULL DEFAULT 0,
+                net_zakatable_egp REAL    NOT NULL DEFAULT 0,
+                zakat_due_egp     REAL    NOT NULL DEFAULT 0,
+                usd_egp_rate      REAL    NOT NULL DEFAULT 0,
+                gold_21k_price    REAL    NOT NULL DEFAULT 0,
+                breakdown_json    TEXT    NOT NULL DEFAULT '[]',
+                notes             TEXT    NOT NULL DEFAULT '',
+                updated_at        TEXT    NOT NULL DEFAULT ''
+            );
             """
             )
             has_items = self._conn.execute(
@@ -542,6 +572,144 @@ class Store:
 
     def get_price(self, symbol: str) -> Optional[float]:
         return self.prices().get(symbol.upper().strip())
+
+    # --- zakat payments & 1st-of-Ramadan assessments -------------------------------
+    def add_zakat_payment(
+        self,
+        cycle_hijri: int,
+        date: str,
+        amount: float,
+        currency: str = "EGP",
+        fx_rate: float = 1.0,
+        category: str = "General",
+        recipient: str = "",
+        notes: str = "",
+    ) -> int:
+        ccy = (currency or "EGP").strip().upper() or "EGP"
+        rate = 1.0 if ccy == "EGP" else float(fx_rate)
+        amt = float(amount)
+        if amt <= 0 or rate <= 0:
+            raise ValueError("Zakat payment amount and fx_rate must be positive")
+        amt_egp = round(amt * rate, 2)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO zakat_payments "
+                "(cycle_hijri, date, amount, currency, fx_rate, amount_egp, category, recipient, notes, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(cycle_hijri),
+                    str(date)[:10],
+                    amt,
+                    ccy,
+                    rate,
+                    amt_egp,
+                    (category or "General").strip() or "General",
+                    (recipient or "").strip(),
+                    (notes or "").strip(),
+                    now_iso(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def update_zakat_payment(
+        self,
+        payment_id: int,
+        cycle_hijri: int,
+        date: str,
+        amount: float,
+        currency: str = "EGP",
+        fx_rate: float = 1.0,
+        category: str = "General",
+        recipient: str = "",
+        notes: str = "",
+    ) -> None:
+        ccy = (currency or "EGP").strip().upper() or "EGP"
+        rate = 1.0 if ccy == "EGP" else float(fx_rate)
+        amt = float(amount)
+        if amt <= 0 or rate <= 0:
+            raise ValueError("Zakat payment amount and fx_rate must be positive")
+        amt_egp = round(amt * rate, 2)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE zakat_payments SET cycle_hijri = ?, date = ?, amount = ?, currency = ?, "
+                "fx_rate = ?, amount_egp = ?, category = ?, recipient = ?, notes = ? WHERE id = ?",
+                (
+                    int(cycle_hijri),
+                    str(date)[:10],
+                    amt,
+                    ccy,
+                    rate,
+                    amt_egp,
+                    (category or "General").strip() or "General",
+                    (recipient or "").strip(),
+                    (notes or "").strip(),
+                    int(payment_id),
+                ),
+            )
+            self._conn.commit()
+
+    def delete_zakat_payment(self, payment_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM zakat_payments WHERE id = ?", (int(payment_id),))
+            self._conn.commit()
+
+    def list_zakat_payments(self, cycle_hijri: Optional[int] = None) -> list[dict]:
+        with self._lock:
+            if cycle_hijri is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM zakat_payments WHERE cycle_hijri = ? ORDER BY date DESC, id DESC",
+                    (int(cycle_hijri),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM zakat_payments ORDER BY date DESC, id DESC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_zakat_assessment(self, assessment: dict) -> None:
+        """Save or update a locked 1st-of-Ramadan Zakat assessment keyed by ``cycle_hijri``."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO zakat_assessments "
+                "(cycle_hijri, ramadan_date, locked_date, nisab_egp, gross_egp, debt_egp, "
+                "net_zakatable_egp, zakat_due_egp, usd_egp_rate, gold_21k_price, breakdown_json, notes, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(cycle_hijri) DO UPDATE SET "
+                "ramadan_date = excluded.ramadan_date, locked_date = excluded.locked_date, "
+                "nisab_egp = excluded.nisab_egp, gross_egp = excluded.gross_egp, debt_egp = excluded.debt_egp, "
+                "net_zakatable_egp = excluded.net_zakatable_egp, zakat_due_egp = excluded.zakat_due_egp, "
+                "usd_egp_rate = excluded.usd_egp_rate, gold_21k_price = excluded.gold_21k_price, "
+                "breakdown_json = excluded.breakdown_json, notes = excluded.notes, updated_at = excluded.updated_at",
+                (
+                    int(assessment["cycle_hijri"]),
+                    str(assessment.get("ramadan_date") or "")[:10],
+                    str(assessment.get("locked_date") or "")[:10],
+                    float(assessment.get("nisab_egp") or 0.0),
+                    float(assessment.get("gross_egp") or 0.0),
+                    float(assessment.get("debt_egp") or 0.0),
+                    float(assessment.get("net_zakatable_egp") or 0.0),
+                    float(assessment.get("zakat_due_egp") or 0.0),
+                    float(assessment.get("usd_egp_rate") or 0.0),
+                    float(assessment.get("gold_21k_price") or 0.0),
+                    str(assessment.get("breakdown_json") or "[]"),
+                    str(assessment.get("notes") or "").strip(),
+                    now_iso(),
+                ),
+            )
+            self._conn.commit()
+
+    def delete_zakat_assessment(self, cycle_hijri: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM zakat_assessments WHERE cycle_hijri = ?", (int(cycle_hijri),))
+            self._conn.commit()
+
+    def list_zakat_assessments(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM zakat_assessments ORDER BY cycle_hijri DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def close(self) -> None:
         self._conn.close()

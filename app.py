@@ -21,14 +21,20 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+import tracker.chart as _chart_mod
 import tracker.db as _db_mod
+import tracker.insights as _ins_mod
 import tracker.market as _mkt_mod
 import tracker.networth as _nw_mod
 import tracker.nw_insights as _nwi_mod
+import tracker.zakat as _zk_mod
 
 _saved_defaults = _db_mod.Store.__init__.__defaults__
+importlib.reload(_chart_mod)
+importlib.reload(_ins_mod)
 importlib.reload(_nw_mod)
 importlib.reload(_nwi_mod)
+importlib.reload(_zk_mod)
 importlib.reload(_mkt_mod)
 importlib.reload(_db_mod)
 _db_mod.Store.__init__.__defaults__ = _saved_defaults
@@ -76,6 +82,7 @@ from tracker.networth import (
 )
 from tracker import nw_insights as nwi
 from tracker import insights as ins
+from tracker import zakat as zk
 from tracker.market import USD_EGP_CODE, fetch_realtime_price, us_stock_code
 from tracker.portfolio import Dividend
 from tracker.prices import fetch_latest_eodhd_close
@@ -95,7 +102,7 @@ st.set_page_config(page_title="Portfolio & Stock Tracker", page_icon=":chart_wit
 
 
 @st.cache_resource
-def get_store(_schema_version: int = 6) -> Store:
+def get_store(_schema_version: int = 7) -> Store:
     s = Store()
     s.data_version = 0
 
@@ -114,6 +121,8 @@ def get_store(_schema_version: int = 6) -> Store:
         "add_corporate_action", "delete_corporate_action", "upsert_price_history", "set_fund",
         "set_setting", "add_net_worth_item", "update_net_worth_item", "delete_net_worth_item",
         "upsert_net_worth_snapshot", "delete_net_worth_snapshot", "set_net_worth_item_price",
+        "add_zakat_payment", "update_zakat_payment", "delete_zakat_payment",
+        "upsert_zakat_assessment", "delete_zakat_assessment",
     ):
         setattr(s, name, _invalidating(getattr(s, name)))
     return s
@@ -140,6 +149,8 @@ def load_data(version: int, db_mtime_ns: int):
         store.settings(),
         store.list_net_worth_items(),
         store.list_net_worth_snapshots(),
+        store.list_zakat_payments(),
+        store.list_zakat_assessments(),
     )
 
 if "price_sync_message" not in st.session_state:
@@ -408,6 +419,7 @@ if "toast" in st.session_state:
 (
     all_txn_rows, all_dividend_rows, saved_prices, saved_price_entries,
     all_action_rows, price_history, fund_rows, settings_rows, all_nw_rows, all_nw_snapshots,
+    all_zakat_payments, all_zakat_assessments,
 ) = load_data(store.data_version, os.stat(store.db_path).st_mtime_ns)
 fund_symbols = set(fund_rows)  # symbols flagged as funds: priced by hand, never synced from EODHD
 app_settings = dict(settings_rows)  # persisted preferences (deposit rate, size limit, ...)
@@ -516,10 +528,13 @@ adj_txns = apply_corporate_actions(txns, all_action_rows)
 positions = compute_positions(adj_txns, dividends=all_dividends_obj, prices=saved_prices)
 symbols = sorted({t.symbol for t in txns})
 
-(tab_portfolio, tab_allocation, tab_perf, tab_heatmap, tab_dca, tab_prices, tab_txns, tab_dividends, tab_networth) = st.tabs(
+(
+    tab_portfolio, tab_allocation, tab_perf, tab_heatmap, tab_dca,
+    tab_prices, tab_txns, tab_dividends, tab_networth, tab_zakat,
+) = st.tabs(
     [
         "📊 Portfolio", "🥧 Allocation", "📈 Performance", "🗺️ Heatmap", "🧮 Buy / Sell Planner",
-        "💲 Prices", "🧾 Transactions", "💰 Dividends", "🏦 Net Worth",
+        "💲 Prices", "🧾 Transactions", "💰 Dividends", "🏦 Net Worth", "🕌 Zakat",
     ]
 )
 
@@ -1601,6 +1616,39 @@ def rebalance_view(held: dict, saved_prices: dict, funds) -> None:
         st.info("Every sector you hold is at its limit.")
 
 
+def _dca_worst_case_view() -> None:
+    """What the planned buys would lose if prices slid steadily (vs the same money in one lump)."""
+    st.subheader("Worst case")
+    horizon = st.radio("Horizon", ["1 month", "3 months", "6 months"], index=1, horizontal=True, key="wc_horizon")
+    days = {"1 month": 30, "3 months": 90, "6 months": 180}[horizon]
+    wc = ins.dca_worst_case(dca_plans, days)
+    if wc["invested"] <= 0:
+        st.info("These plans don't make a buy within that horizon.")
+        return
+    st.metric(f"Planned buys over {horizon}", money(wc["invested"]), delta_color="off")
+    df = pd.DataFrame(
+        [
+            {
+                "If prices fall steadily by": f"-{r['decline']:.0f}%",
+                f"Loss on plan ({CCY})": r["loss"],
+                "Loss %": r["loss_pct"],
+                f"Same money in one lump ({CCY})": r["lump_loss"],
+            }
+            for r in wc["rows"]
+        ]
+    )
+    st.dataframe(
+        df.style.map(lambda v: f"color: {RED}; font-weight: 600", subset=[f"Loss on plan ({CCY})", "Loss %"])
+        .format({f"Loss on plan ({CCY})": "{:,.0f}", "Loss %": "{:.1f}%", f"Same money in one lump ({CCY})": "{:,.0f}"}),
+        hide_index=True, use_container_width=True,
+    )
+    st.caption(
+        "Assumes every planned stock falls in a straight line to the stated level at the end of the horizon, "
+        "so later buys come cheaper. A rough stress test, not a forecast. Fees are ignored and gains from a "
+        "later recovery aren't counted."
+    )
+
+
 def dca_plans_view(held: dict, saved_prices: dict) -> None:
     """Fixed-amount, fixed-schedule buying plans with on-track / due / overdue status."""
     st.caption(
@@ -1632,6 +1680,9 @@ def dca_plans_view(held: dict, saved_prices: dict) -> None:
         )
     else:
         st.info("No plans yet. Add one below.")
+
+    if dca_plans:
+        _dca_worst_case_view()
 
     st.subheader("Add / update a plan")
     c1, c2, c3, c4 = st.columns(4)
@@ -1904,6 +1955,54 @@ def _alpha_section(curve: list[dict], index_points: list, today: str) -> None:
     )
 
 
+def _profit_cushion_section(positions, profit: float) -> None:
+    """How far your stocks can fall before total profit reaches zero."""
+    stocks = [p for p in positions if p.quantity > 0 and p.symbol not in fund_symbols and p.market_value is not None]
+    exposed = sum(p.market_value for p in stocks)
+    c = ins.profit_cushion(profit, exposed)
+    with st.expander("🛟 Profit cushion: how far can prices fall?", expanded=True):
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Total profit", money(profit), help="Realized + unrealized + dividends.")
+        m2.metric("Stocks exposed to the market", money(exposed), help="Open stock positions; funds are left out.")
+        if c["cushion_pct"] is not None:
+            m3.metric("Fall that erases profit", f"-{c['cushion_pct']:.1f}%", help="If every stock fell by the same %.")
+        elif c["needed_gain_pct"] is not None:
+            m3.metric("Rise needed to break even", f"+{c['needed_gain_pct']:.1f}%", help="If every stock rose by the same %.")
+        else:
+            m3.metric("Fall that erases profit", "—")
+        sc = pd.DataFrame(
+            [{"If stocks move": f"{x:+.0f}%", f"Total profit ({CCY})": v} for x, v in c["scenarios"]]
+        )
+        st.dataframe(
+            sc.style.map(lambda v: f"color: {_tone(v)}; font-weight: 600", subset=[f"Total profit ({CCY})"])
+            .format({f"Total profit ({CCY})": lambda v: _signed(v)}),
+            hide_index=True, use_container_width=True,
+        )
+        rows = [
+            {
+                "Symbol": p.symbol,
+                f"Value ({CCY})": p.market_value,
+                "Vs break-even %": p.breakeven_pct * 100 if p.breakeven_pct is not None else None,
+                f"Cushion ({CCY})": (p.market_value - p.breakeven * p.quantity) if p.breakeven else None,
+            }
+            for p in stocks
+        ]
+        if rows:
+            st.caption("Per holding: how far each stock sits above (+) or below (−) your break-even.")
+            tdf = pd.DataFrame(rows).sort_values(f"Cushion ({CCY})", na_position="last")
+            st.dataframe(
+                tdf.style.map(lambda v: f"color: {_tone(v if v == v else None)}; font-weight: 600",
+                              subset=["Vs break-even %", f"Cushion ({CCY})"])
+                .format({f"Value ({CCY})": "{:,.0f}", "Vs break-even %": lambda v: "—" if v is None or v != v else f"{v:+.1f}%",
+                         f"Cushion ({CCY})": lambda v: "—" if v is None or v != v else _signed(v)}),
+                hide_index=True, use_container_width=True,
+            )
+        st.caption(
+            "A rough guide, not a forecast: it assumes all stocks move together by the same percentage. "
+            "Buying more increases the amount exposed, so the same % fall then costs more."
+        )
+
+
 @st.fragment
 def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
     today = cairo_today().isoformat()
@@ -2005,6 +2104,7 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
         height=CARD_HEIGHT,
     )
     _alpha_section(curve, curve_history.get(EGX30_SYMBOL, []), today)
+    _profit_cushion_section(positions, profit)
 
     priced_days = len({d for s in held_symbols for d, _ in history.get(s, [])})
     st.caption(
@@ -3957,3 +4057,507 @@ with tab_networth:
         positions, fund_symbols, all_nw_rows, all_nw_snapshots,
         adj_txns, price_history, saved_price_entries, all_dividend_rows,
     )
+
+
+# --- Zakat tab ---------------------------------------------------------------
+@st.dialog("🕌 Zakat Payment", width="medium")
+def zakat_payment_dialog(
+    pay_row: dict | None,
+    nonce: int,
+    default_cycle: int,
+    cycle_options: list[int],
+    ramadan_overrides: dict[int, str],
+    usd_rate: float,
+) -> None:
+    """Add (pay_row=None) or edit a Zakat payment."""
+    editing = pay_row is not None
+    p = f"zkpay{nonce}_"
+    cur_cycle = int(pay_row["cycle_hijri"]) if editing else int(default_cycle)
+    if cur_cycle not in cycle_options:
+        cycle_options = sorted(set(cycle_options + [cur_cycle]))
+
+    cycle_hy = st.selectbox(
+        "Ramadan Zakat Cycle",
+        cycle_options,
+        index=cycle_options.index(cur_cycle),
+        format_func=lambda hy: zk.cycle_label(hy, ramadan_overrides),
+        key=f"{p}cycle",
+    )
+    c1, c2 = st.columns(2)
+    pay_date = c1.date_input(
+        "Date Given",
+        value=date.fromisoformat(str(pay_row["date"])[:10]) if editing else cairo_today(),
+        key=f"{p}date",
+    )
+    ccy_opts = ["EGP", "USD", "EUR", "SAR", "GBP", "AED"]
+    cur_ccy = str(pay_row.get("currency") or "EGP").upper() if editing else "EGP"
+    if cur_ccy not in ccy_opts:
+        ccy_opts.append(cur_ccy)
+    ccy = c2.selectbox("Currency", ccy_opts, index=ccy_opts.index(cur_ccy), key=f"{p}ccy")
+
+    a1, a2 = st.columns(2)
+    amt = a1.number_input(
+        f"Amount ({ccy})",
+        min_value=0.0,
+        step=100.0 if ccy == "EGP" else 10.0,
+        format="%.2f",
+        value=float(pay_row["amount"]) if editing else 0.0,
+        key=f"{p}amt",
+    )
+    if ccy == "EGP":
+        fx = 1.0
+        a2.text_input("FX Rate", value="1.00 EGP", disabled=True, key=f"{p}fx_ro")
+    else:
+        default_fx = float(pay_row["fx_rate"]) if (editing and str(pay_row.get("currency")).upper() == ccy) else (
+            usd_rate if (ccy == "USD" and usd_rate > 0) else 1.0
+        )
+        fx = a2.number_input(
+            f"FX Rate ({CCY} per 1 {ccy})",
+            min_value=0.01,
+            step=0.05,
+            format="%.2f",
+            value=max(default_fx, 0.01),
+            key=f"{p}fx",
+        )
+        if amt > 0:
+            st.caption(f"Equivalent in {CCY}: **{amt * fx:,.2f} {CCY}**")
+
+    cats = list(zk.ZAKAT_CATEGORIES)
+    cur_cat = str(pay_row.get("category") or "General") if editing else cats[0]
+    if cur_cat not in cats:
+        cats.append(cur_cat)
+    k1, k2 = st.columns(2)
+    category = k1.selectbox("Category", cats, index=cats.index(cur_cat), key=f"{p}cat")
+    recipient = k2.text_input(
+        "Recipient / Cause (optional)",
+        value=str(pay_row.get("recipient") or "") if editing else "",
+        placeholder="e.g. Relative, Hospital case, Food bank…",
+        key=f"{p}rec",
+    )
+    notes = st.text_input(
+        "Notes (optional)",
+        value=str(pay_row.get("notes") or "") if editing else "",
+        placeholder="e.g. Monthly support — advance Zakat",
+        key=f"{p}notes",
+    )
+
+    b1, b2 = st.columns(2)
+    if b1.button("💾 Save payment", type="primary", use_container_width=True, key=f"{p}save"):
+        if amt <= 0:
+            st.error("Please enter an amount greater than zero.")
+            return
+        if editing:
+            store.update_zakat_payment(
+                int(pay_row["id"]), int(cycle_hy), pay_date.isoformat(),
+                float(amt), ccy, float(fx), category, recipient, notes,
+            )
+            st.session_state["toast"] = f"Updated Zakat payment ({amt * fx:,.0f} {CCY})."
+        else:
+            store.add_zakat_payment(
+                int(cycle_hy), pay_date.isoformat(),
+                float(amt), ccy, float(fx), category, recipient, notes,
+            )
+            st.session_state["toast"] = f"Logged Zakat payment ({amt * fx:,.0f} {CCY})."
+        st.rerun()
+    if b2.button("Cancel", use_container_width=True, key=f"{p}cancel"):
+        st.rerun()
+
+
+@st.fragment
+def zakat_tab(positions, funds, nw_rows: list[dict], payments: list[dict], assessments: list[dict]) -> None:
+    import json as _json
+
+    today = cairo_today()
+    items = [
+        NetWorthItem(
+            id=int(r["id"]), category=r["category"], name=r["name"], quantity=float(r["quantity"]),
+            unit_value=float(r["unit_value"]), karat=int(r["karat"]), grams=float(r["grams"]),
+            currency=str(r.get("currency") or "EGP"),
+            fx_rate=float(r.get("fx_rate") if r.get("fx_rate") is not None else 1.0),
+            notes=r["notes"], maturity_date=str(r.get("maturity_date") or ""),
+            monthly_amount=float(r.get("monthly_amount") or 0.0),
+            updated_at=str(r.get("updated_at") or ""),
+        )
+        for r in nw_rows
+    ]
+
+    p24_raw = setting_float("gold_24k_price", 0.0)
+    p21_raw = setting_float("gold_21k_price", 0.0)
+    p24, p21 = effective_gold_prices(p24_raw, p21_raw)
+    usd_rate = setting_float("usd_egp_rate", 0.0)
+
+    ramadan_overrides = zk.load_ramadan_overrides(app_settings.get(zk.SETTING_RAMADAN_OVERRIDES))
+    exempt_gold_ids = zk.load_int_id_set(app_settings.get(zk.SETTING_EXEMPT_GOLD_IDS))
+    inst_months = int(setting_float(zk.SETTING_INSTALLMENT_MONTHS, 1.0) or 1)
+
+    active_hy = zk.active_cycle_hijri(today, ramadan_overrides)
+    known_hys = {int(p["cycle_hijri"]) for p in payments} | {int(a["cycle_hijri"]) for a in assessments}
+    cycle_options = sorted(set(range(active_hy - 2, active_hy + 3)) | known_hys)
+
+    head_col, pick_col, date_col, add_col = st.columns([2.2, 2.6, 1.1, 1.3], vertical_alignment="bottom")
+    with head_col:
+        st.subheader("🕌 Zakat Calculator & Ledger")
+        st.caption("1st of Ramadan → 1st of Ramadan (2.5% Hijri Hawl · Dar al-Ifta 85g 21K Nisab)")
+    selected_hy = pick_col.selectbox(
+        "Zakat Cycle (Hawl)",
+        cycle_options,
+        index=cycle_options.index(active_hy),
+        format_func=lambda hy: zk.cycle_label(hy, ramadan_overrides) + (" ★ Current" if hy == active_hy else ""),
+        key="zk_selected_cycle",
+    )
+    cycle_start, cycle_due = zk.cycle_window(selected_hy, ramadan_overrides)
+
+    with date_col.popover("📅 Ramadan Date", use_container_width=True):
+        st.markdown(f"**1 Ramadan {selected_hy} AH**")
+        st.caption("Adjust by ±1–2 days if Egyptian moon sighting differs from the astronomical calendar.")
+        picked_due = st.date_input(
+            f"1 Ramadan {selected_hy} (Gregorian)",
+            value=cycle_due,
+            key=f"zk_ramadan_dt_{selected_hy}",
+        )
+        d1, d2 = st.columns(2)
+        if d1.button("Save date", type="primary", use_container_width=True, key=f"zk_save_dt_{selected_hy}"):
+            new_ov = dict(ramadan_overrides)
+            new_ov[int(selected_hy)] = picked_due.isoformat()
+            store.set_setting(zk.SETTING_RAMADAN_OVERRIDES, _json.dumps(new_ov))
+            st.session_state["toast"] = f"Set 1 Ramadan {selected_hy} to {picked_due.isoformat()}."
+            st.rerun()
+        if int(selected_hy) in ramadan_overrides and d2.button("Reset", use_container_width=True, key=f"zk_rst_dt_{selected_hy}"):
+            new_ov = {k: v for k, v in ramadan_overrides.items() if k != int(selected_hy)}
+            store.set_setting(zk.SETTING_RAMADAN_OVERRIDES, _json.dumps(new_ov))
+            st.rerun()
+
+    if add_col.button("+ Log Zakat Given", type="primary", use_container_width=True, key="zk_add_btn"):
+        zakat_payment_dialog(None, _new_dialog_nonce(), selected_hy, cycle_options, ramadan_overrides, usd_rate)
+
+    live_calc = zk.compute_zakat(
+        positions, funds, items, p24, p21, usd_rate,
+        exempt_gold_ids=exempt_gold_ids, installment_months=inst_months,
+    )
+    if not live_calc["nisab_ready"]:
+        st.warning(
+            "Enter a **21K or 24K Gold price** on the **🏦 Net Worth** tab so the 85g 21K Gold *Nisab* "
+            "threshold can be verified accurately."
+        )
+
+    assessments_by_hy = {int(a["cycle_hijri"]): a for a in assessments}
+    locked = assessments_by_hy.get(int(selected_hy))
+
+    if locked is not None:
+        due_egp = float(locked["zakat_due_egp"])
+        net_zakatable = float(locked["net_zakatable_egp"])
+        nisab_egp = float(locked["nisab_egp"])
+        above_nisab = net_zakatable >= nisab_egp if nisab_egp > 0 else net_zakatable > 0
+        try:
+            display_rows = _json.loads(locked.get("breakdown_json") or "[]")
+        except ValueError:
+            display_rows = live_calc["rows"]
+    else:
+        due_egp = live_calc["zakat_due_egp"]
+        net_zakatable = live_calc["net_zakatable_egp"]
+        nisab_egp = live_calc["nisab_egp"]
+        above_nisab = live_calc["above_nisab"]
+        display_rows = live_calc["rows"]
+
+    cycle_payments = [p for p in payments if int(p["cycle_hijri"]) == int(selected_hy)]
+    summary = zk.summarize_payments(due_egp, cycle_payments, today, cycle_due)
+
+    # --- Status & Lock bar ---------------------------------------------------
+    s_col, act_col1, act_col2 = st.columns([4.2, 1.4, 1.1], vertical_alignment="center")
+    if locked is not None:
+        s_col.success(
+            f"🔒 **Official 1 Ramadan {selected_hy} Assessment Locked** on `{locked['locked_date']}` · "
+            f"Zakat Due frozen at **{money(due_egp)}** "
+            f"*(Live today would be {money(live_calc['zakat_due_egp'])})*."
+        )
+        if act_col1.button("🔄 Update Snapshot", use_container_width=True, key=f"zk_resnap_{selected_hy}",
+                           help="Overwrite this cycle's locked snapshot with today's live balances & prices."):
+            store.upsert_zakat_assessment({
+                "cycle_hijri": int(selected_hy),
+                "ramadan_date": cycle_due.isoformat(),
+                "locked_date": today.isoformat(),
+                "nisab_egp": live_calc["nisab_egp"],
+                "gross_egp": live_calc["gross_zakatable_egp"],
+                "debt_egp": live_calc["deductible_debt_egp"],
+                "net_zakatable_egp": live_calc["net_zakatable_egp"],
+                "zakat_due_egp": live_calc["zakat_due_egp"],
+                "usd_egp_rate": usd_rate,
+                "gold_21k_price": p21,
+                "breakdown_json": _json.dumps(live_calc["rows"]),
+                "notes": locked.get("notes") or "",
+            })
+            st.session_state["toast"] = f"Updated 1 Ramadan {selected_hy} assessment snapshot."
+            st.rerun()
+        if act_col2.button("🔓 Unlock", use_container_width=True, key=f"zk_unlock_{selected_hy}",
+                           help="Return this cycle to live tracking."):
+            store.delete_zakat_assessment(int(selected_hy))
+            st.session_state["toast"] = f"Unlocked {selected_hy} AH cycle (back to live estimate)."
+            st.rerun()
+    else:
+        days_left = summary["days_to_ramadan"]
+        timing_txt = (
+            f"**{days_left:,} day(s)** until **1 Ramadan {selected_hy}** (`{cycle_due.isoformat()}`)"
+            if days_left > 0
+            else (
+                f"**Today is 1 Ramadan {selected_hy}!** Lock your assessment below once prices & balances are updated."
+                if days_left == 0
+                else f"**1 Ramadan {selected_hy}** (`{cycle_due.isoformat()}`) was **{abs(days_left):,} day(s) ago**."
+            )
+        )
+        s_col.info(
+            f"📡 **Live Estimate** — {timing_txt} Any Zakat logged before 1st of Ramadan counts as "
+            "advance Zakat (*Ta'jeel*) toward this cycle."
+        )
+        if act_col1.button("🔒 Lock Assessment", use_container_width=True, key=f"zk_lock_{selected_hy}",
+                           help="Freeze this cycle's 1st-of-Ramadan Zakatable wealth and 2.5% Zakat due."):
+            store.upsert_zakat_assessment({
+                "cycle_hijri": int(selected_hy),
+                "ramadan_date": cycle_due.isoformat(),
+                "locked_date": today.isoformat(),
+                "nisab_egp": live_calc["nisab_egp"],
+                "gross_egp": live_calc["gross_zakatable_egp"],
+                "debt_egp": live_calc["deductible_debt_egp"],
+                "net_zakatable_egp": live_calc["net_zakatable_egp"],
+                "zakat_due_egp": live_calc["zakat_due_egp"],
+                "usd_egp_rate": usd_rate,
+                "gold_21k_price": p21,
+                "breakdown_json": _json.dumps(live_calc["rows"]),
+                "notes": "",
+            })
+            st.session_state["toast"] = f"Locked 1 Ramadan {selected_hy} assessment at {money(live_calc['zakat_due_egp'])}."
+            st.rerun()
+
+    # --- 4 KPI Metrics + Visual Progress Bar ---------------------------------
+    m1, m2, m3, m4 = st.columns(4)
+    nisab_txt = (
+        f"{net_zakatable / nisab_egp:.1f}× Nisab ({nisab_egp:,.0f} {CCY})"
+        if (nisab_egp > 0 and above_nisab)
+        else (f"Below Nisab ({nisab_egp:,.0f} {CCY})" if nisab_egp > 0 else "Set 21K gold price")
+    )
+    m1.metric(
+        "Net Zakatable Wealth",
+        money(net_zakatable),
+        nisab_txt,
+        delta_color="normal" if above_nisab else "off",
+        help="100% of EGX equities, vested US stock (PCOR), mutual funds, CDs, FX & gold, minus immediate debts.",
+    )
+    usd_eq_txt = f"≈ ${due_egp / usd_rate:,.0f} USD · 2.5%" if usd_rate > 0 else "2.5% lunar Hawl"
+    m2.metric(
+        f"Zakat Due ({selected_hy} AH)",
+        money(due_egp),
+        usd_eq_txt,
+        delta_color="off",
+        help="Exact 2.5% (1/40) on Net Zakatable Wealth when at or above the 85g 21K gold Nisab.",
+    )
+    m3.metric(
+        "Given Out So Far",
+        money(summary["paid_egp"]),
+        f"{summary['progress_pct']:.1f}% · {summary['payment_count']} payment(s)",
+        delta_color="off",
+    )
+    if summary["surplus_egp"] > 0:
+        m4.metric(
+            "Completed (+ Sadaqah)",
+            "0.00 EGP left",
+            f"+{summary['surplus_egp']:,.0f} {CCY} extra Sadaqah",
+            delta_color="normal",
+        )
+    else:
+        pace_txt = (
+            f"~{summary['monthly_pace_egp']:,.0f} {CCY}/mo until Ramadan"
+            if summary["monthly_pace_egp"] > 0
+            else ("Completed ✓" if due_egp > 0 and summary["remaining_egp"] == 0 else "Due for distribution")
+        )
+        m4.metric("Remaining Zakat", money(summary["remaining_egp"]), pace_txt, delta_color="off")
+
+    pct_bar = summary["progress_pct"]
+    bar_color = "#2ecc71" if pct_bar >= 100.0 else ("#f1c40f" if pct_bar >= 40.0 else "#3498db")
+    st.markdown(
+        f"<div style='background:#1c1f26;border:1px solid #2a2e37;border-radius:10px;padding:12px 16px;margin:6px 0 18px'>"
+        f"<div style='display:flex;justify-content:space-between;font-size:.86rem;margin-bottom:6px'>"
+        f"<span style='color:#9aa0a6'>Distribution Progress · Cycle <b>{cycle_start.strftime('%d %b %Y')} → {cycle_due.strftime('%d %b %Y')}</b></span>"
+        f"<span style='font-weight:700;color:{bar_color}'>{pct_bar:.1f}% ({summary['paid_egp']:,.0f} / {due_egp:,.0f} {CCY})</span>"
+        f"</div>"
+        f"<div style='height:12px;background:#262a33;border-radius:6px;overflow:hidden'>"
+        f"<div style='width:{min(pct_bar, 100.0):.2f}%;height:100%;background:{bar_color};border-radius:6px'></div>"
+        f"</div></div>",
+        unsafe_allow_html=True,
+    )
+
+    sub_ledger, sub_breakdown = st.tabs(["🤲 Zakat Given Out (Ledger)", "🧮 Zakatable Wealth Breakdown"])
+
+    # --- Sub-tab 1: Zakat Given Out Ledger -----------------------------------
+    with sub_ledger:
+        if not cycle_payments:
+            st.info(
+                f"No Zakat payments logged for **{selected_hy} AH** yet. Click **+ Log Zakat Given** above "
+                "whenever you distribute Zakat (in EGP or USD)."
+            )
+        else:
+            if summary["by_category"]:
+                cat_Str = " · ".join(
+                    f"**{c['category']}**: {c['amount_egp']:,.0f} {CCY} ({c['share_pct']:.0f}%)"
+                    for c in summary["by_category"]
+                )
+                st.caption(f"By recipient category: {cat_Str}")
+
+            pay_table = [
+                {
+                    "Date": p["date"],
+                    "Category": p["category"],
+                    "Recipient / Cause": p["recipient"] or "—",
+                    "Original Amount": (
+                        f"{float(p['amount']):,.2f} {p['currency']}"
+                        + (f" @ {float(p['fx_rate']):,.2f}" if str(p["currency"]).upper() != "EGP" else "")
+                    ),
+                    f"Amount ({CCY})": float(p["amount_egp"]),
+                    "% of Zakat Due": (float(p["amount_egp"]) / due_egp * 100.0) if due_egp > 0 else 0.0,
+                    "Notes": p["notes"] or "—",
+                }
+                for p in cycle_payments
+            ]
+            pay_df = pd.DataFrame(pay_table)
+            ev = st.dataframe(
+                _commas(pay_df, {f"Amount ({CCY})": "{:,.2f}"}),
+                use_container_width=True,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key=f"zk_pay_tbl_{selected_hy}",
+                column_config={
+                    "% of Zakat Due": st.column_config.NumberColumn(format="%.1f%%"),
+                },
+            )
+            sel_rows = ev.selection.rows
+            if sel_rows:
+                chosen_p = cycle_payments[sel_rows[0]]
+                st.caption(
+                    f"Selected: **{chosen_p['date']} · {chosen_p['category']} · "
+                    f"{float(chosen_p['amount_egp']):,.2f} {CCY}**"
+                )
+                ec, dc, _ = st.columns([1, 1, 4])
+                if ec.button("✏️ Edit", key=f"zk_edit_{chosen_p['id']}", use_container_width=True):
+                    zakat_payment_dialog(
+                        chosen_p, _new_dialog_nonce(), selected_hy, cycle_options, ramadan_overrides, usd_rate,
+                    )
+                with dc.popover("🗑 Delete", use_container_width=True):
+                    st.write(f"Delete **{float(chosen_p['amount_egp']):,.2f} {CCY}** payment on `{chosen_p['date']}`?")
+                    if st.button("Confirm delete", type="primary", key=f"zk_del_{chosen_p['id']}"):
+                        store.delete_zakat_payment(int(chosen_p["id"]))
+                        st.session_state["toast"] = "Deleted Zakat payment."
+                        st.rerun()
+            else:
+                st.caption("Select any payment row above to edit or delete it.")
+
+        # All-cycles summary if the user has logged across multiple Hijri years
+        other_cycles = sorted({int(p["cycle_hijri"]) for p in payments} - {int(selected_hy)}, reverse=True)
+        if other_cycles:
+            with st.expander("📜 History Across Other Ramadan Cycles", expanded=False):
+                hist_rows = []
+                for hy in sorted({int(p["cycle_hijri"]) for p in payments} | set(assessments_by_hy.keys()), reverse=True):
+                    hy_pays = [p for p in payments if int(p["cycle_hijri"]) == hy]
+                    paid_h = sum(float(p["amount_egp"]) for p in hy_pays)
+                    lk = assessments_by_hy.get(hy)
+                    due_h = float(lk["zakat_due_egp"]) if lk else (due_egp if hy == int(selected_hy) else None)
+                    hist_rows.append({
+                        "Cycle": zk.cycle_label(hy, ramadan_overrides),
+                        "Status": "🔒 Locked" if lk else "📡 Live",
+                        f"Zakat Due ({CCY})": due_h,
+                        f"Given Out ({CCY})": paid_h,
+                        f"Remaining ({CCY})": max(due_h - paid_h, 0.0) if due_h is not None else None,
+                        "Payments": len(hy_pays),
+                    })
+                st.dataframe(
+                    pd.DataFrame(hist_rows).style.format({
+                        f"Zakat Due ({CCY})": lambda v: "—" if v is None or v != v else f"{v:,.2f}",
+                        f"Given Out ({CCY})": "{:,.2f}",
+                        f"Remaining ({CCY})": lambda v: "—" if v is None or v != v else f"{v:,.2f}",
+                    }),
+                    hide_index=True,
+                    use_container_width=True,
+                )
+
+    # --- Sub-tab 2: Zakatable Wealth Breakdown -------------------------------
+    with sub_breakdown:
+        if locked is None and live_calc["slices"]:
+            st.markdown("##### By Asset Category")
+            slice_df = pd.DataFrame([
+                {
+                    "Asset Slice": s["label"],
+                    f"Zakatable Value ({CCY})": s["zakatable_egp"],
+                    "Share of Gross": f"{s['share_pct']:.1f}%" if s["key"] != "debt" else "—",
+                    f"Zakat 2.5% ({CCY})": s["zakat_egp"],
+                }
+                for s in live_calc["slices"]
+            ])
+            st.dataframe(
+                _commas(slice_df, {f"Zakatable Value ({CCY})": "{:,.2f}", f"Zakat 2.5% ({CCY})": "{:,.2f}"}),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+        st.markdown("##### Holding-by-Holding Breakdown")
+        if display_rows:
+            det_df = pd.DataFrame([
+                {
+                    "Type": r["category"],
+                    "Holding": r["name"],
+                    "Position / Balance": r["details"],
+                    f"Total Value ({CCY})": float(r["value_egp"]),
+                    f"Zakatable ({CCY})": float(r["zakatable_egp"]),
+                    f"Zakat 2.5% ({CCY})": float(r.get("zakat_egp") or 0.0),
+                    "Fiqh Rule Applied": r["rule"],
+                }
+                for r in display_rows
+            ])
+            st.dataframe(
+                _commas(det_df, {
+                    f"Total Value ({CCY})": "{:,.2f}",
+                    f"Zakatable ({CCY})": "{:,.2f}",
+                    f"Zakat 2.5% ({CCY})": "{:,.2f}",
+                }),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+        with st.expander("⚙️ Fiqh Rules & Edge-Case Settings (Al-Azhar / Dar al-Ifta)", expanded=False):
+            st.markdown(
+                "- **Hawl & Rate:** Anchored on **1st of Ramadan → 1st of Ramadan** (Hijri lunar year = **2.5%**).\n"
+                "- **Nisab Standard:** **85 grams of 21K Gold** (Dar al-Ifta al-Misriyyah & Al-Azhar Bait al-Zakat).\n"
+                "- **EGX & Vested US Stock (`PCOR`):** Valued at **100% of market value** on 1st of Ramadan "
+                "(safest standard; unvested RSU grants are excluded until vested).\n"
+                "- **Advance Zakat (*Ta'jeel*):** Any Zakat paid during the year before 1st of Ramadan naturally leaves "
+                "your cash balance *and* reduces your remaining obligation for that Ramadan cycle."
+            )
+            gold_items = [it for it in items if it.category == CAT_GOLD and it.quantity > 0]
+            if gold_items:
+                st.markdown("**Gold Items — Personal-Use Jewelry Exemption** *(bars & coins should stay unchecked)*:")
+                new_exempt: set[int] = set()
+                for g_it in gold_items:
+                    checked = st.checkbox(
+                        f"Exempt `{g_it.name}` ({g_it.quantity:g} × {g_it.grams:g}g {g_it.karat}K) as worn personal jewelry",
+                        value=(g_it.id in exempt_gold_ids),
+                        key=f"zk_ex_gold_{g_it.id}",
+                    )
+                    if checked:
+                        new_exempt.add(g_it.id)
+                if new_exempt != exempt_gold_ids:
+                    store.set_setting(zk.SETTING_EXEMPT_GOLD_IDS, _json.dumps(sorted(new_exempt)))
+                    st.rerun()
+
+            inst_liabs = [it for it in items if it.category == CAT_LIABILITY and it.monthly_amount > 0]
+            if inst_liabs:
+                new_inst = st.selectbox(
+                    "Long-term installment loans: how many due monthly installments to deduct?",
+                    [1, 12],
+                    index=0 if inst_months != 12 else 1,
+                    format_func=lambda m: "Current month's due installment (1 month)" if m == 1 else "Next 12 months of installments",
+                    key="zk_inst_months",
+                )
+                if int(new_inst) != inst_months:
+                    store.set_setting(zk.SETTING_INSTALLMENT_MONTHS, int(new_inst))
+                    st.rerun()
+
+
+with tab_zakat:
+    zakat_tab(positions, fund_symbols, all_nw_rows, all_zakat_payments, all_zakat_assessments)

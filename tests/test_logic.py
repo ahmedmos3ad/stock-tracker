@@ -899,6 +899,12 @@ class InsightsTests(unittest.TestCase):
         self.assertAlmostEqual(ins.period_return(pts, 132.0, today, "1D"), 10.0)   # live vs last close
         self.assertAlmostEqual(ins.period_return(pts, 120.0, today, "1D"), (120 / 110 - 1) * 100)  # equal -> prev close
         self.assertAlmostEqual(ins.period_return(pts, 120.0, today, "1W"), (120 / 110 - 1) * 100)  # base 10-22 -> 10-20
+        # WTD on Thu 2026-10-29 anchors at Sat 2026-10-24 -> last close <= 10-24 is 10-20 (110.0).
+        self.assertEqual(ins.wtd_start_date(D(2026, 10, 25)), D(2026, 10, 24))  # Sunday -> Saturday
+        self.assertEqual(ins.wtd_start_date(D(2026, 10, 29)), D(2026, 10, 24))  # Thursday -> Saturday
+        self.assertEqual(ins.wtd_start_date(D(2026, 10, 30)), D(2026, 10, 24))  # Friday -> same week's Saturday
+        self.assertEqual(ins.wtd_start_date(D(2026, 10, 31)), D(2026, 10, 24))  # Saturday -> prev Saturday
+        self.assertAlmostEqual(ins.period_return(pts, 120.0, today, "WTD"), (120 / 110 - 1) * 100)
         self.assertIsNone(ins.period_return(pts, 120.0, today, "6M"))   # history starts Jun 10, 6M reaches earlier
         self.assertIsNone(ins.period_return(pts, 120.0, today, "YTD"))  # history starts after Jan 1
         self.assertIsNone(ins.period_return([], 1.0, today, "1M"))
@@ -983,6 +989,41 @@ class InsightsTests(unittest.TestCase):
         self.assertEqual(ins.band_color(-2.0), "#571523")
         self.assertEqual(len(ins.BREADTH_COLORS), len(ins.BREADTH_LABELS))
 
+    def test_profit_cushion(self):
+        from tracker import insights as ins
+
+        c = ins.profit_cushion(12000.0, 600000.0, scenarios=(-1.0, -2.0, -10.0))
+        self.assertAlmostEqual(c["cushion_pct"], 2.0)
+        self.assertIsNone(c["needed_gain_pct"])
+        self.assertEqual([round(v) for _, v in c["scenarios"]], [6000, 0, -48000])
+        neg = ins.profit_cushion(-3000.0, 300000.0)
+        self.assertIsNone(neg["cushion_pct"])
+        self.assertAlmostEqual(neg["needed_gain_pct"], 1.0)
+        none = ins.profit_cushion(5000.0, 0.0)
+        self.assertIsNone(none["cushion_pct"])
+        self.assertIsNone(none["needed_gain_pct"])
+
+    def test_dca_worst_case(self):
+        from tracker import insights as ins
+
+        plans = {"A": {"amount": 1000.0, "frequency": "Weekly"}}
+        wc = ins.dca_worst_case(plans, 42, declines=(0.0, 20.0))   # 6 weekly buys
+        self.assertEqual(wc["per_plan"]["A"]["buys"], 6)
+        self.assertAlmostEqual(wc["invested"], 6000.0)
+        flat, drop = wc["rows"]
+        self.assertAlmostEqual(flat["loss"], 0.0)                   # no decline, no loss
+        # Prices at the six buys: 1, 1-0.2/6, ... ; value = sum(1000/p) * 0.8
+        expected = sum(1000 / (1 - 0.2 * (i * 7) / 42) for i in range(6)) * 0.8
+        self.assertAlmostEqual(drop["value"], expected)
+        self.assertAlmostEqual(drop["lump_loss"], -1200.0)
+        self.assertGreater(drop["loss"], drop["lump_loss"])         # DCA loses less than a lump sum
+        self.assertEqual(ins.dca_worst_case({}, 90)["invested"], 0.0)
+        mixed = ins.dca_worst_case({"A": {"amount": 100.0, "frequency": "Monthly"},
+                                    "B": {"amount": 50.0, "frequency": "Every 2 weeks"}}, 90)
+        self.assertEqual(mixed["per_plan"]["A"]["buys"], 3)
+        self.assertEqual(mixed["per_plan"]["B"]["buys"], 6)
+        self.assertAlmostEqual(mixed["invested"], 600.0)
+
     def test_alpha_series(self):
         from tracker import insights as ins
 
@@ -1019,6 +1060,96 @@ class InsightsTests(unittest.TestCase):
         ]
         self.assertAlmostEqual(ins.modified_dietz_ytd(curve2, "2026-01-01")["profit"], 100.0)
         self.assertIsNone(ins.modified_dietz_ytd(curve[:1], "2026-01-01"))
+
+
+class ZakatTests(unittest.TestCase):
+    def test_ramadan_cycles_and_overrides(self):
+        from datetime import date as D
+        from tracker import zakat as zk
+
+        # 1 Ramadan 1448 AH = 2027-02-08; in Nov 2026 active cycle is 1448 AH.
+        self.assertEqual(zk.ramadan_1_date(1448), D(2027, 2, 8))
+        self.assertEqual(zk.active_cycle_hijri(D(2026, 11, 28)), 1448)
+        # Throughout the 30 days of Ramadan 1448 (Feb 8 – Mar 9, 2027), 1448 stays active.
+        self.assertEqual(zk.active_cycle_hijri(D(2027, 2, 8)), 1448)
+        self.assertEqual(zk.active_cycle_hijri(D(2027, 3, 9)), 1448)
+        # On 1 Shawwal 1448 (Mar 10, 2027), default cycle advances to 1449 AH.
+        self.assertEqual(zk.active_cycle_hijri(D(2027, 3, 10)), 1449)
+        # Moon-sighting ±1 day override works.
+        ov = zk.load_ramadan_overrides('{"1448": "2027-02-09"}')
+        self.assertEqual(zk.ramadan_1_date(1448, ov), D(2027, 2, 9))
+
+    def test_compute_zakat_nisab_assets_and_debts(self):
+        from tracker import zakat as zk
+        from tracker.networth import NetWorthItem
+        from tracker.portfolio import Position
+
+        # 21K gold = 6,000 EGP/g -> Dar al-Ifta Nisab (85g 21K) = 510,000 EGP.
+        pos = [Position(symbol="ETEL", quantity=1000, broker_avg=100.0, current_price=140.0)]  # 140,000 EGP
+        items = [
+            NetWorthItem(id=1, category="us_stock", name="PCOR", quantity=100, unit_value=75.0, currency="USD", fx_rate=50.0),  # 375,000
+            NetWorthItem(id=2, category="fund", name="Thndr Cloud", quantity=50000.0, currency="EGP"),                          # 50,000
+            NetWorthItem(id=3, category="cd", name="NBE CD", quantity=100000.0, unit_value=21.0, currency="EGP"),               # 100,000
+            NetWorthItem(id=4, category="gold", name="Gold Pound", quantity=2.0, karat=21, grams=8.0),                          # 16g * 6,000 = 96,000
+            NetWorthItem(id=5, category="liability", name="Credit Card", quantity=25000.0, currency="EGP"),                     # -25,000 full deduct
+            NetWorthItem(id=6, category="liability", name="Car Loan", quantity=200000.0, monthly_amount=10000.0, currency="EGP"),  # -10,000 (1 mo due)
+        ]
+        res = zk.compute_zakat(pos, set(), items, price_24k=0.0, price_21k=6000.0, usd_egp_rate=50.0)
+        self.assertAlmostEqual(res["nisab_egp"], 510000.0)
+        self.assertAlmostEqual(res["gross_zakatable_egp"], 761000.0)
+        self.assertAlmostEqual(res["deductible_debt_egp"], 35000.0)
+        self.assertAlmostEqual(res["net_zakatable_egp"], 726000.0)
+        self.assertTrue(res["above_nisab"])
+        self.assertAlmostEqual(res["zakat_due_egp"], 726000.0 * 0.025)
+
+        # Below Nisab -> 0 Zakat due.
+        small = zk.compute_zakat([], set(), [items[2]], price_24k=0.0, price_21k=6000.0, usd_egp_rate=50.0)
+        self.assertFalse(small["above_nisab"])
+        self.assertEqual(small["zakat_due_egp"], 0.0)
+
+        # Exempting personal-use jewelry removes only that gold item.
+        ex = zk.compute_zakat(pos, set(), items, price_24k=0.0, price_21k=6000.0, usd_egp_rate=50.0, exempt_gold_ids={4})
+        self.assertAlmostEqual(ex["net_zakatable_egp"], 726000.0 - 96000.0)
+
+    def test_zakat_payments_summary_and_store_crud(self):
+        import tempfile
+        from datetime import date as D
+        from tracker import zakat as zk
+        from tracker.db import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Store(f"{tmp}/z.db")
+            p1 = st.add_zakat_payment(1448, "2026-11-28", 10000.0, "EGP", 1.0, "Family & Relatives", "Aunt", "Advance")
+            p2 = st.add_zakat_payment(1448, "2026-12-10", 200.0, "USD", 54.0, "Medical Aid", "Clinic", "")
+            pays = st.list_zakat_payments(1448)
+            self.assertEqual(len(pays), 2)
+            # 10,000 + (200 * 54 = 10,800) = 20,800 EGP paid against 90,000 EGP due.
+            s = zk.summarize_payments(90000.0, pays, D(2026, 11, 28), D(2027, 2, 8))
+            self.assertAlmostEqual(s["paid_egp"], 20800.0)
+            self.assertAlmostEqual(s["remaining_egp"], 69200.0)
+            self.assertEqual(s["surplus_egp"], 0.0)
+            self.assertEqual(s["days_to_ramadan"], 72)
+            self.assertGreater(s["monthly_pace_egp"], 0.0)
+
+            # Update & lock assessment round-trip.
+            st.update_zakat_payment(p1, 1448, "2026-11-28", 85000.0, "EGP", 1.0, "Family & Relatives", "Aunt", "Updated")
+            s2 = zk.summarize_payments(90000.0, st.list_zakat_payments(1448), D(2027, 2, 8), D(2027, 2, 8))
+            self.assertAlmostEqual(s2["paid_egp"], 95800.0)
+            self.assertEqual(s2["remaining_egp"], 0.0)
+            self.assertAlmostEqual(s2["surplus_egp"], 5800.0)  # Extra counts as Sadaqah
+
+            st.upsert_zakat_assessment({
+                "cycle_hijri": 1448, "ramadan_date": "2027-02-08", "locked_date": "2027-02-08",
+                "nisab_egp": 521050.0, "gross_egp": 3683200.0, "debt_egp": 25000.0,
+                "net_zakatable_egp": 3658200.0, "zakat_due_egp": 91455.0,
+                "usd_egp_rate": 54.21, "gold_21k_price": 6130.0, "breakdown_json": "[]",
+            })
+            self.assertEqual(len(st.list_zakat_assessments()), 1)
+            st.delete_zakat_payment(p2)
+            st.delete_zakat_assessment(1448)
+            self.assertEqual(len(st.list_zakat_payments(1448)), 1)
+            self.assertEqual(len(st.list_zakat_assessments()), 0)
+            st.close()
 
 
 if __name__ == "__main__":

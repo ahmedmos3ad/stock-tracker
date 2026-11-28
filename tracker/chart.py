@@ -110,7 +110,8 @@ _TEMPLATE = r"""
 <script>
 const D = __DATA__.map(p => ({...p, t: Date.parse(p.d + "T00:00:00Z"), r: p.v - p.c}));
 const HAS_IDX = __HASIDX__, CCY = __CCY__, GREEN = "#7ed957", RED = "#ff4d6a", PURPLE = "#8c8cff", BG = "#0e1117";
-const RANGES = ["1D", "1M", "6M", "1Y", "YTD", "All"];
+const RANGES = ["1D", "WTD", "1W", "1M", "6M", "1Y", "YTD", "All"];
+const RANGE_TIPS = {WTD: "EGX week-to-date (Sun–Thu, vs last week's close)", "1W": "Rolling 7 days"};
 let view = "returns", range = __RANGE__, hover = null, pts = [];
 const H = 300, M = {l: 46, r: 6, t: 8, b: 8};
 const $ = id => document.getElementById(id);
@@ -134,6 +135,8 @@ function sliceRange() {
   const last = D[D.length - 1], day = 86400000;
   let cut = 0;
   if (range === "1D") cut = last.t - day;
+  else if (range === "WTD") cut = last.t - (new Date(last.t).getUTCDay() + 1) * day;
+  else if (range === "1W") cut = last.t - 7 * day;
   else if (range === "1M") cut = last.t - 30 * day;
   else if (range === "6M") cut = last.t - 182 * day;
   else if (range === "1Y") cut = last.t - 365 * day;
@@ -258,6 +261,7 @@ function setView(v) {
 $("vReturns").onclick = () => setView("returns"); $("vEquity").onclick = () => setView("equity");
 RANGES.forEach(r => {
   const b = document.createElement("button"); b.textContent = r; b.dataset.r = r;
+  if (RANGE_TIPS[r]) b.title = RANGE_TIPS[r];
   b.onclick = () => { range = r; hover = null; document.querySelectorAll("#pills button")
     .forEach(x => x.classList.toggle("on", x.dataset.r === r)); render(); };
   if (r === range) b.classList.add("on");
@@ -342,7 +346,8 @@ _ALPHA_TEMPLATE = r"""
 <script>
 const D = __DATA__.map(p => ({...p, t: Date.parse(p.d + "T00:00:00Z")}));
 const GREEN = "#7ed957", RED = "#ff4d6a", GREY = "#9aa0a6", GOLD = "#f1c40f", BG = "#0e1117";
-const RANGES = ["1M", "3M", "6M", "YTD", "All"];
+const RANGES = ["WTD", "1W", "1M", "3M", "6M", "YTD", "All"];
+const RANGE_TIPS = {WTD: "EGX week-to-date (Sun–Thu, vs last week's close)", "1W": "Rolling 7 days"};
 let range = __RANGE__, hover = null, pts = [];
 const H = 320, M = {l: 46, r: 6, t: 8, b: 8};
 const $ = id => document.getElementById(id);
@@ -354,7 +359,9 @@ function sliceRange() {
   if (!D.length) return [];
   const last = D[D.length - 1], day = 86400000;
   let cut = 0;
-  if (range === "1M") cut = last.t - 31 * day;
+  if (range === "WTD") cut = last.t - (new Date(last.t).getUTCDay() + 1) * day;
+  else if (range === "1W") cut = last.t - 7 * day;
+  else if (range === "1M") cut = last.t - 31 * day;
   else if (range === "3M") cut = last.t - 92 * day;
   else if (range === "6M") cut = last.t - 183 * day;
   else if (range === "YTD") cut = Date.UTC(new Date(last.t).getUTCFullYear(), 0, 1);
@@ -432,6 +439,7 @@ function render() {
 }
 RANGES.forEach(r => {
   const b = document.createElement("button"); b.textContent = r; b.dataset.r = r;
+  if (RANGE_TIPS[r]) b.title = RANGE_TIPS[r];
   b.onclick = () => { range = r; hover = null; document.querySelectorAll("#pills button")
     .forEach(x => x.classList.toggle("on", x.dataset.r === r)); render(); };
   if (r === range) b.classList.add("on");

@@ -403,7 +403,17 @@ def allocate_cash(rooms: Mapping[str, float], cash: float) -> dict[str, float]:
 
 
 # --- heatmap ---------------------------------------------------------------------------
-HEAT_PERIODS = {"1D": None, "1W": 7, "1M": 31, "3M": 92, "6M": 183, "1Y": 365, "YTD": "ytd"}
+HEAT_PERIODS = {"1D": None, "WTD": "wtd", "1W": 7, "1M": 31, "3M": 92, "6M": 183, "1Y": 365, "YTD": "ytd"}
+
+
+def wtd_start_date(today: date) -> date:
+    """Saturday immediately before the current EGX (Sun–Thu) trading week.
+
+    Using Saturday as the baseline anchors WTD to last week's Thursday close, so Sunday's move is
+    included on Sunday–Thursday and Friday/Saturday show the just-completed Sun–Thu week.
+    """
+    days_since_sunday = (today.weekday() + 1) % 7
+    return today - timedelta(days=days_since_sunday + 1)
 _BREADTH_EDGES = [0.5, 2.0, 5.0, 8.0, 12.0, 15.0]
 BREADTH_LABELS = ["<-15", "-15…-12", "-12…-8", "-8…-5", "-5…-2", "-2…-0.5", "-0.5…0", "0",
                   "0…0.5", "0.5…2", "2…5", "5…8", "8…12", "12…15", ">15"]
@@ -434,6 +444,8 @@ def period_return(
     spec = HEAT_PERIODS.get(period)
     if spec == "ytd":
         start = date(today.year, 1, 1)
+    elif spec == "wtd":
+        start = wtd_start_date(today)
     elif isinstance(spec, int):
         start = today - timedelta(days=spec)
     else:
@@ -570,3 +582,60 @@ BREADTH_COLORS = [
     "#53a13b", "#4a8e35", "#417b2f", "#386829", "#2f5523", "#26441d", "#1d3317",
 ]
 BREADTH_LOSER, BREADTH_NEUTRAL, BREADTH_GAINER = "#fe3d57", "#757575", "#65c647"
+
+
+# --- profit cushion ----------------------------------------------------------------------
+def profit_cushion(
+    profit: float, exposed_value: float, scenarios: Iterable[float] = (-1.0, -2.0, -5.0, -10.0, -15.0)
+) -> dict:
+    """How far prices can fall before total profit hits zero.
+
+    ``exposed_value`` is what actually moves with the market (stocks, not funds/cash). Assumes every
+    exposed holding moves by the same percentage, so it's a rough guide, not a forecast.
+    ``cushion_pct`` is the fall that erases a positive profit; ``needed_gain_pct`` is the rise needed
+    to get a negative profit back to zero.
+    """
+    exposed = max(float(exposed_value), 0.0)
+    out = {
+        "profit": profit, "exposed": exposed, "cushion_pct": None, "needed_gain_pct": None,
+        "scenarios": [(s, profit + exposed * s / 100) for s in scenarios],
+    }
+    if exposed > 0:
+        if profit > 0:
+            out["cushion_pct"] = profit / exposed * 100
+        else:
+            out["needed_gain_pct"] = -profit / exposed * 100
+    return out
+
+
+# --- DCA worst case ------------------------------------------------------------------------
+def dca_worst_case(
+    plans: Mapping[str, Mapping], horizon_days: int, declines: Iterable[float] = (10.0, 20.0, 30.0)
+) -> dict:
+    """Loss on planned buys if prices fall steadily by X% over ``horizon_days``.
+
+    Each plan buys its amount every ``frequency`` days from day 0; the price falls in a straight line
+    to ``-X%`` at the horizon end, so later buys are cheaper than earlier ones. The ``lump`` figure
+    is the same money invested all at once on day 0, for comparison. Fees are ignored.
+    """
+    declines = list(declines)
+    invested = 0.0
+    buys = []                                  # (amount, fraction of horizon elapsed at the buy)
+    per_plan = {}
+    for sym, plan in plans.items():
+        every = FREQ_DAYS.get(plan.get("frequency", "Monthly"), 30)
+        n = max(int(horizon_days // every), 0)
+        amt = float(plan.get("amount", 0.0))
+        per_plan[sym] = {"buys": n, "invested": n * amt}
+        invested += n * amt
+        buys += [(amt, (i * every) / horizon_days) for i in range(n)]
+    rows = []
+    for d in declines:
+        end = 1 - d / 100
+        value = sum(a / (1 - d / 100 * t) for a, t in buys) * end
+        rows.append({
+            "decline": d, "value": value, "loss": value - invested,
+            "loss_pct": (value / invested - 1) * 100 if invested else 0.0,
+            "lump_loss": -invested * d / 100,
+        })
+    return {"invested": invested, "rows": rows, "per_plan": per_plan}
