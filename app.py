@@ -548,12 +548,12 @@ positions = compute_positions(adj_txns, dividends=all_dividends_obj, prices=save
 symbols = sorted({t.symbol for t in txns})
 
 (
-    tab_portfolio, tab_allocation, tab_perf, tab_heatmap, tab_dca,
-    tab_prices, tab_txns, tab_dividends, tab_networth, tab_zakat,
+    tab_portfolio, tab_insights, tab_perf, tab_dca,
+    tab_prices, tab_ledger, tab_networth, tab_zakat,
 ) = st.tabs(
     [
-        "📊 Portfolio", "🥧 Allocation", "📈 Performance", "🗺️ Heatmap", "🧮 Buy / Sell Planner",
-        "💲 Prices", "🧾 Transactions", "💰 Dividends", "🏦 Net Worth", "🕌 Zakat",
+        "📊 Portfolio", "🧭 Insights", "📈 Performance", "🧮 Planner",
+        "💲 Prices", "📒 Ledger", "🏦 Net Worth", "🕌 Zakat",
     ]
 )
 
@@ -565,22 +565,35 @@ _TONE_BG = {GREEN: "rgba(46,204,113,.15)", RED: "rgba(231,76,60,.15)", GREY: "rg
 
 PORTFOLIO_CSS = """
 <style>
-.pf-card{background:#1c1f26;border:1px solid #2a2e37;border-radius:14px;padding:16px 18px;margin-bottom:14px}
-.pf-head{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+.pf-card{background:#1c1f26;border:1px solid #2a2e37;border-radius:14px;padding:16px 18px;margin-bottom:14px;
+  transition:border-color .15s ease}
+.pf-card:hover{border-color:#3b4252}
+.pf-head{display:flex;align-items:center;gap:11px;margin-bottom:13px}
 .pf-logo{border-radius:10px;background:#fff;padding:3px;object-fit:contain;flex:none}
 .pf-initials{background:#2b6cb0;color:#fff;display:flex;align-items:center;justify-content:center;
   font-weight:700;font-size:13px;padding:0}
 .pf-id{flex:1;min-width:0}
+.pf-sym-row{display:flex;align-items:center;gap:7px}
 .pf-sym{font-weight:700;font-size:1.05rem;line-height:1.2}
-.pf-name{color:#9aa0a6;font-size:.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pf-pill{font-weight:700;font-size:.8rem;padding:3px 10px;border-radius:999px;white-space:nowrap}
-.pf-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px}
-.pf-l{display:block;color:#9aa0a6;font-size:.7rem;text-transform:uppercase;letter-spacing:.05em}
-.pf-v{font-weight:600;font-size:1rem}
-.pf-hero{font-size:1.25rem;font-weight:700}
-.pf-card details{margin-top:14px;border-top:1px solid #2a2e37;padding-top:8px}
-.pf-card summary{cursor:pointer;color:#9aa0a6;font-size:.8rem}
-.pf-rows{display:grid;grid-template-columns:1fr auto;gap:4px 12px;margin-top:8px;font-size:.85rem}
+.pf-wtag{font-size:.71rem;font-weight:600;color:#9aa0a6;background:rgba(154,160,166,.13);
+  padding:1px 7px;border-radius:999px;white-space:nowrap}
+.pf-name{color:#9aa0a6;font-size:.77rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.pf-pill{font-weight:700;font-size:.76rem;padding:3px 9px;border-radius:999px;white-space:nowrap}
+.pf-top-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin-bottom:11px}
+.pf-l{display:block;color:#9aa0a6;font-size:.69rem;text-transform:uppercase;letter-spacing:.05em}
+.pf-v{font-weight:600;font-size:.98rem}
+.pf-hero{font-size:1.22rem;font-weight:700;line-height:1.25}
+.pf-sub{display:block;color:#8a8f98;font-size:.75rem;font-weight:500;margin-top:2px}
+.pf-lenses{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:4px}
+.pf-lens{background:#15181e;border:1px solid #252932;border-radius:10px;padding:9px 11px}
+.pf-lens-hd{display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:4px}
+.pf-lens-t{color:#9aa0a6;font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.pf-lens-pct{font-size:.74rem;font-weight:700;padding:1px 6px;border-radius:6px;white-space:nowrap}
+.pf-lens-px{font-size:1.02rem;font-weight:700;color:#e6e6e6}
+.pf-lens-pnl{font-size:.77rem;font-weight:600;margin-top:2px}
+.pf-card details{margin-top:12px;border-top:1px solid #2a2e37;padding-top:8px}
+.pf-card summary{cursor:pointer;color:#9aa0a6;font-size:.79rem}
+.pf-rows{display:grid;grid-template-columns:1fr auto;gap:4px 12px;margin-top:8px;font-size:.83rem}
 .pf-rows span:nth-child(odd){color:#9aa0a6}
 .pf-rows span:nth-child(even){text-align:right;font-weight:600}
 .al-row{display:grid;grid-template-columns:130px 1fr 64px 190px;align-items:center;gap:12px;
@@ -623,52 +636,138 @@ def logo_html(symbol: str, size: int = 40) -> str:
     return f"<div class='pf-logo pf-initials' style='width:{size}px;height:{size}px'>{_esc((symbol or '?')[:4])}</div>"
 
 
-def position_card_html(p) -> str:
-    """One holding as a single HTML block (one element instead of a dozen widgets)."""
+def _latest_market_session(history: dict) -> str:
+    """Most recent date present across saved stock daily closes."""
+    dates = [
+        pts[-1][0]
+        for s, pts in history.items()
+        if pts and s not in fund_symbols and not s.endswith(".INDX")
+    ]
+    return max(dates) if dates else cairo_today().isoformat()
+
+
+def _symbol_day_move(sym: str, current_price: float | None, history: dict, session_date: str) -> dict:
+    """Return ``{prev, pnl_per_share, pct, active}`` comparing ``current_price`` against prior close."""
+    pts = history.get(sym, [])
+    if current_price is None or not pts:
+        return {"prev": None, "diff": None, "pct": None, "active": False}
+    prev_pts = [px for dt, px in pts if dt < session_date]
+    has_session = any(dt >= session_date for dt, _ in pts)
+    if not prev_pts:
+        return {"prev": None, "diff": None, "pct": None, "active": False}
+    prev_px = prev_pts[-1]
+    if not has_session or prev_px <= 0:
+        return {"prev": prev_px, "diff": 0.0, "pct": 0.0, "active": False}
+    diff = current_price - prev_px
+    return {"prev": prev_px, "diff": diff, "pct": diff / prev_px, "active": True}
+
+
+def position_card_html(p, weight_pct: float | None = None, day_move: dict | None = None) -> str:
+    """One holding rendered with side-by-side Break-Even vs THNDR Broker Avg lenses and 1D move."""
     is_fund_pos = p.symbol in fund_symbols
     name = "Fund · manual NAV" if is_fund_pos else ((companies.COMPANIES.get(p.symbol) or {}).get("name") or "")
-    pill_tone = _tone(p.breakeven_pct)
-    pill = (
-        f"<span class='pf-pill' style='color:{pill_tone};background:{_TONE_BG[pill_tone]}'>"
-        f"{pct(p.breakeven_pct)}</span>"
-        if p.breakeven_pct is not None
+
+    dm = day_move or {}
+    day_pct = dm.get("pct")
+    if not is_fund_pos and day_pct is not None and dm.get("active"):
+        d_tone = _tone(day_pct)
+        day_pnl = (dm.get("diff") or 0.0) * p.quantity
+        prev_px = dm.get("prev")
+        tip = (
+            f"Today: {_signed(day_pnl, f' {CCY}')} (prev close {price(prev_px)})"
+            if prev_px is not None
+            else "1-day move"
+        )
+        pill = (
+            f"<span class='pf-pill' title='{_esc(tip)}' "
+            f"style='color:{d_tone};background:{_TONE_BG[d_tone]}'>"
+            f"{pct(day_pct)} 1D</span>"
+        )
+    elif is_fund_pos:
+        pill = "<span class='pf-pill' style='color:#9aa0a6;background:rgba(154,160,166,.13)'>FUND</span>"
+    else:
+        pill = ""
+
+    w_badge = (
+        f"<span class='pf-wtag' title='Share of open portfolio value'>{weight_pct:.1f}%</span>"
+        if weight_pct is not None
         else ""
     )
 
-    def cell(label: str, value: str, cls: str = "pf-v") -> str:
-        return f"<div><span class='pf-l'>{label}</span><span class='{cls}'>{value}</span></div>"
+    mv_str = egx_money(p.market_value) if p.market_value is not None else "—"
+    top_grid = (
+        "<div class='pf-top-grid'>"
+        f"<div><span class='pf-l'>Current price</span><span class='pf-hero'>{price(p.current_price)}</span>"
+        f"<span class='pf-sub'>{p.quantity:,} shares</span></div>"
+        f"<div style='text-align:right'><span class='pf-l'>Market value</span><span class='pf-hero'>{mv_str}</span>"
+        + (
+            f"<span class='pf-sub'>1D: {_colored(_signed((dm.get('diff') or 0.0) * p.quantity, f' {CCY}'), dm.get('diff'))}</span>"
+            if (not is_fund_pos and dm.get("active") and dm.get("diff") is not None)
+            else f"<span class='pf-sub'>Cost: {egx_money(p.cost_basis_remaining)}</span>"
+        )
+        + "</div></div>"
+    )
 
-    be = price(p.breakeven) if p.breakeven is not None else "—"
-    grid = "".join(
-        [
-            cell("Break-even", be, "pf-hero"),
-            cell("Current price", price(p.current_price), "pf-hero"),
-            cell("Qty held", f"{p.quantity:,}"),
-            cell("Market value", egx_money(p.market_value) if p.market_value is not None else "—"),
-            cell("Total P&amp;L", _colored(_signed(p.total_pnl, f" {CCY}"), p.total_pnl)),
-            cell("Total return", _colored(pct(p.total_return_pct), p.total_return_pct)),
-        ]
+    def lens_box(title: str, tip_text: str, avg_px: float | None, gain_pct: float | None, pnl_val: float | None) -> str:
+        t_color = _tone(gain_pct)
+        badge = (
+            f"<span class='pf-lens-pct' style='color:{t_color};background:{_TONE_BG[t_color]}'>{pct(gain_pct)}</span>"
+            if gain_pct is not None
+            else ""
+        )
+        px_txt = price(avg_px) if (avg_px is not None and avg_px > 0) else ("≤ 0 (house money)" if avg_px is not None else "—")
+        pnl_txt = _colored(_signed(pnl_val, f" {CCY}"), pnl_val) if pnl_val is not None else "—"
+        return (
+            f"<div class='pf-lens' title='{_esc(tip_text)}'>"
+            f"<div class='pf-lens-hd'><span class='pf-lens-t'>{title}</span>{badge}</div>"
+            f"<div class='pf-lens-px'>{px_txt}</div>"
+            f"<div class='pf-lens-pnl'>{pnl_txt}</div>"
+            "</div>"
+        )
+
+    lenses = (
+        "<div class='pf-lenses'>"
+        + lens_box(
+            "True Break-Even",
+            "Net cash break-even per share = (all buys − all sells − dividends) ÷ shares held. Positive means you are net profitable in real cash.",
+            p.breakeven,
+            p.breakeven_pct,
+            p.total_pnl,
+        )
+        + lens_box(
+            "THNDR Broker Avg",
+            "Moving weighted-average buy price shown by THNDR on open shares (ignores prior realized gains/losses & dividends).",
+            p.broker_avg if p.quantity > 0 else None,
+            p.unrealized_pct,
+            p.unrealized_pnl,
+        )
+        + "</div>"
     )
 
     def row(label: str, value: str) -> str:
         return f"<span>{label}</span><span>{value}</span>"
 
-    rows = "".join(
+    extra_rows = []
+    if dm.get("prev") is not None and not is_fund_pos:
+        extra_rows.append(row("Prev close", price(dm["prev"])))
+    extra_rows.extend(
         [
-            row("Unrealized P&amp;L", _colored(_signed(p.unrealized_pnl, f" {CCY}"), p.unrealized_pnl)),
-            row("Unrealized %", _colored(pct(p.unrealized_pct), p.unrealized_pct)),
-            row("Realized P&amp;L", _colored(_signed(p.realized_pnl, f" {CCY}"), p.realized_pnl)),
-            row("Net invested", egx_money(p.net_invested)),
-            row("Broker avg (THNDR)", price(p.broker_avg) if p.quantity > 0 else "—"),
-            row("Pure avg buy", price(p.pure_avg_buy)),
+            row("Realized + dividends", _colored(_signed(p.realized_pnl, f" {CCY}"), p.realized_pnl)),
+            row("Net cash tied up", egx_money(p.net_invested)),
+            row("Broker cost basis", egx_money(p.cost_basis_remaining)),
+            row("Pure avg buy (no fees)", price(p.pure_avg_buy)),
         ]
     )
+    rows = "".join(extra_rows)
+
     return (
         "<div class='pf-card'>"
         f"<div class='pf-head'>{logo_html(p.symbol)}"
-        f"<div class='pf-id'><div class='pf-sym'>{_esc(p.symbol)}</div><div class='pf-name'>{_esc(name)}</div></div>"
+        f"<div class='pf-id'><div class='pf-sym-row'><span class='pf-sym'>{_esc(p.symbol)}</span>{w_badge}</div>"
+        f"<div class='pf-name'>{_esc(name)}</div></div>"
         f"{pill}</div>"
-        f"<div class='pf-grid'>{grid}</div>"
+        f"{top_grid}"
+        f"{lenses}"
         f"<details><summary>More details</summary><div class='pf-rows'>{rows}</div></details>"
         "</div>"
     )
@@ -795,10 +894,12 @@ def _concentration_banner(held) -> None:
 
 
 PORTFOLIO_SORTS = {
-    "Most underwater": lambda p: p.breakeven_pct if p.breakeven_pct is not None else float("inf"),
-    "Market value": lambda p: -(p.market_value or 0),
-    "Total P&L": lambda p: -(p.total_pnl or 0),
-    "Symbol": lambda p: p.symbol,
+    "Market value": "mv",
+    "Today %": "day",
+    "Vs break-even": "be",
+    "Vs broker avg": "avg",
+    "Net P&L": "pnl",
+    "Symbol": "sym",
 }
 
 
@@ -806,38 +907,115 @@ PORTFOLIO_SORTS = {
 def portfolio_tab(positions) -> None:
     st.markdown(PORTFOLIO_CSS, unsafe_allow_html=True)
 
-    total_invested = sum(p.net_invested for p in positions)
-    total_market = sum(p.market_value for p in positions if p.market_value is not None)
-    total_realized = sum(p.realized_pnl for p in positions)
-    total_unrealized = sum(p.unrealized_pnl for p in positions if p.unrealized_pnl is not None)
-    total_buy_cost = sum(p.total_buy_cost for p in positions)
-    total_pnl = total_realized + total_unrealized
-    total_return_pct = (total_pnl / total_buy_cost) if total_buy_cost > 0 else None
-    unrealized_pct = (total_unrealized / total_market) if total_market else None
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Net invested", money(total_invested))
-    m2.metric("Market value", money(total_market), pct(unrealized_pct) if unrealized_pct is not None else None)
-    m3.metric("Realized P&L", money(total_realized))
-    m4.metric("Total P&L", money(total_pnl), pct(total_return_pct) if total_return_pct is not None else None)
-
     held = [p for p in positions if p.quantity > 0]
     closed = [p for p in positions if p.quantity <= 0]
+    held_stocks = [p for p in held if p.symbol not in fund_symbols]
+    held_funds = [p for p in held if p.symbol in fund_symbols]
+
+    open_market = sum(p.market_value for p in held if p.market_value is not None)
+    stocks_market = sum(p.market_value for p in held_stocks if p.market_value is not None)
+    funds_market = sum(p.market_value for p in held_funds if p.market_value is not None)
+    open_cost_basis = sum(p.cost_basis_remaining for p in held)
+    open_net_invested = sum(p.net_invested for p in held)
+    open_unrealized = sum(p.unrealized_pnl for p in held if p.unrealized_pnl is not None)
+    open_vs_be_pnl = sum((p.total_pnl or 0.0) for p in held)
+
+    total_realized = sum(p.realized_pnl for p in positions)
+    total_pnl = total_realized + open_unrealized
+
+    # Fixed: divide paper P&L by broker cost basis (not current market value).
+    unrealized_pct = (open_unrealized / open_cost_basis) if open_cost_basis > 0 else None
+    open_be_pct = (open_vs_be_pnl / open_net_invested) if open_net_invested > 0 else None
+
+    session_date = _latest_market_session(price_history)
+    day_moves = {p.symbol: _symbol_day_move(p.symbol, p.current_price, price_history, session_date) for p in held}
+    day_pnl = sum((day_moves[p.symbol]["diff"] or 0.0) * p.quantity for p in held_stocks if day_moves[p.symbol]["active"])
+    prev_stocks_mv = sum(
+        (day_moves[p.symbol]["prev"] if day_moves[p.symbol]["active"] and day_moves[p.symbol]["prev"] else (p.current_price or 0.0)) * p.quantity
+        for p in held_stocks
+    )
+    day_pct = (day_pnl / prev_stocks_mv) if prev_stocks_mv > 0 else None
+
+    bench_sym, bench_lbl = active_benchmark()
+    bench_dm = _symbol_day_move(bench_sym, saved_prices.get(bench_sym), price_history, session_date)
+    day_label = "Today's P&L" if session_date == cairo_today().isoformat() else f"Session P&L ({session_date[5:]})"
+    if day_pct is not None:
+        day_delta = pct(day_pct)
+        if bench_dm.get("active") and bench_dm.get("pct") is not None:
+            day_delta += f" · {bench_lbl} {pct(bench_dm['pct'])}"
+    else:
+        day_delta = None
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    mv_sub = (
+        f"Stocks {stocks_market:,.0f} · Fund {funds_market:,.0f}"
+        if held_funds
+        else f"Cost basis {open_cost_basis:,.0f} {CCY}"
+    )
+    m1.metric(
+        "Open market value",
+        money(open_market),
+        mv_sub,
+        delta_color="off",
+        help="Current market value of all open holdings (EGX stocks + open funds).",
+    )
+    m2.metric(
+        day_label,
+        _signed(day_pnl, f" {CCY}"),
+        day_delta,
+        delta_color="normal" if abs(day_pnl) > 1e-6 else "off",
+        help=f"1-day change across your open EGX stocks on {session_date} vs. the previous trading close.",
+    )
+    m3.metric(
+        "Paper P&L (THNDR)",
+        _signed(open_unrealized, f" {CCY}"),
+        f"{pct(unrealized_pct)} vs broker cost" if unrealized_pct is not None else None,
+        delta_color="normal" if abs(open_unrealized) > 1e-6 else "off",
+        help="Unrealized gain/loss on open shares vs. THNDR moving-average cost basis.",
+    )
+    m4.metric(
+        "Open vs. break-even",
+        _signed(open_vs_be_pnl, f" {CCY}"),
+        f"{pct(open_be_pct)} net cash" if open_be_pct is not None else None,
+        delta_color="normal" if abs(open_vs_be_pnl) > 1e-6 else "off",
+        help="Open holdings valued against true cash break-even (includes realized trims & dividends on these tickers).",
+    )
+    m5.metric(
+        "All-time ledger P&L",
+        _signed(total_pnl, f" {CCY}"),
+        f"Banked & divs: {_signed(total_realized, f' {CCY}')}",
+        delta_color="off",
+        help="Every open position, closed stock/fund, and cash dividend combined across your entire history.",
+    )
 
     _concentration_banner(held)
 
-    head_col, sort_col = st.columns([1, 2], vertical_alignment="center")
+    head_col, sort_col = st.columns([1, 2.4], vertical_alignment="center")
     head_col.subheader(f"Holdings ({len(held)})")
     sort_key = sort_col.radio(
         "Sort by", list(PORTFOLIO_SORTS), horizontal=True, key="pf_sort", label_visibility="collapsed"
     )
 
-    held.sort(key=PORTFOLIO_SORTS[sort_key])
+    sort_mode = PORTFOLIO_SORTS[sort_key]
+    if sort_mode == "mv":
+        held.sort(key=lambda p: -(p.market_value or 0.0))
+    elif sort_mode == "day":
+        held.sort(key=lambda p: -(day_moves[p.symbol]["pct"] if day_moves[p.symbol]["pct"] is not None else -999.0))
+    elif sort_mode == "be":
+        held.sort(key=lambda p: p.breakeven_pct if p.breakeven_pct is not None else float("inf"))
+    elif sort_mode == "avg":
+        held.sort(key=lambda p: p.unrealized_pct if p.unrealized_pct is not None else float("inf"))
+    elif sort_mode == "pnl":
+        held.sort(key=lambda p: -(p.total_pnl or 0.0))
+    else:
+        held.sort(key=lambda p: p.symbol)
+
     per_row = 3
     for start in range(0, len(held), per_row):
         cols = st.columns(per_row)
         for col, p in zip(cols, held[start : start + per_row]):
-            col.markdown(position_card_html(p), unsafe_allow_html=True)
+            w_pct = (p.market_value / open_market * 100.0) if (open_market > 0 and p.market_value is not None) else None
+            col.markdown(position_card_html(p, weight_pct=w_pct, day_move=day_moves.get(p.symbol)), unsafe_allow_html=True)
 
     if closed:
         with st.expander(f"Closed positions ({len(closed)})"):
@@ -866,14 +1044,13 @@ def portfolio_tab(positions) -> None:
                 column_config={"Logo": st.column_config.ImageColumn(" ", width="small")},
             )
 
-    with st.expander("How to read this"):
+    with st.expander("How to read these cards"):
         st.markdown(
-            "- **Break-even** = (money in − money out) ÷ shares held — your *true* average, "
-            "including gains you already locked in.\n"
-            "- **Pill** = how far the current price is above/below your break-even. Negative means "
-            "you're genuinely down, which can be a real DCA opportunity.\n"
-            "- **Broker avg (THNDR)** is the moving average that drifts on re-buys; "
-            "**Pure avg buy** ignores sells entirely. Both are under *More details*."
+            "- **Top-right `1D` badge** = today's (or latest session's) percentage move vs. the previous close.\n"
+            "- **True Break-Even box (left)** = `(all buys − all sells − dividends) ÷ shares held`. Positive `%` means "
+            "selling everything today leaves you net cash-positive across your entire history in that stock.\n"
+            "- **THNDR Broker Avg box (right)** = moving weighted-average buy price on open shares (matches what THNDR "
+            "displays, ignoring prior realized gains/losses & dividends)."
         )
 
 
@@ -1011,9 +1188,6 @@ def drawdown_view(held) -> None:
 with tab_portfolio:
     portfolio_tab(positions)
 
-with tab_allocation:
-    allocation_tab(positions)
-
 # --- Prices tab --------------------------------------------------------------
 def _fetch_close(sym: str, api_key: str):
     """The ONLY path to EODHD's price endpoint. Funds have no feed, so they are refused here."""
@@ -1144,7 +1318,26 @@ def prices_tab(
             + ", ".join(f"**{s}** ({'never priced' if age is None else f'{age} days old'})" for s, age in stale)
         )
 
-    # --- manual price inputs (one form, one Save button) -------------------------------------
+    # --- manual price & index inputs (one unified form, one Save button) ----------------------
+    session_date = _latest_market_session(price_history)
+    index_defs = [
+        (EGX30_CAPPED_SYMBOL, "EGX30 Capped", "index_egx30_capped"),
+        (EGX30_SYMBOL, "EGX30", "index_egx30"),
+    ]
+
+    def _move_caption(sym: str, is_fund: bool) -> str:
+        fresh = freshness_label(saved_price_entries.get(sym, {}).get("updated_at"))
+        if is_fund:
+            return fresh
+        dm = _symbol_day_move(sym, saved_prices.get(sym), price_history, session_date)
+        if dm.get("prev") is None:
+            return fresh
+        prev_txt = f"Prev {dm['prev']:,.2f}"
+        if dm.get("active") and dm.get("pct") is not None:
+            tone = "green" if dm["pct"] > 0 else ("red" if dm["pct"] < 0 else "gray")
+            return f"{prev_txt} · :{tone}[{pct(dm['pct'])}] · {fresh}"
+        return f"{prev_txt} · {fresh}"
+
     def price_box(sym: str, is_fund: bool) -> None:
         head_logo, head_name = st.columns([1, 4], vertical_alignment="center")
         with head_logo:
@@ -1161,7 +1354,7 @@ def prices_tab(
             key=f"price_{sym}",
             label_visibility="collapsed",
         )
-        st.caption(freshness_label(saved_price_entries.get(sym, {}).get("updated_at")))
+        st.caption(_move_caption(sym, is_fund))
 
     with st.form("prices_form", border=False):
         for title, group, is_fund in (
@@ -1175,33 +1368,8 @@ def prices_tab(
             for i, sym in enumerate(group):
                 with pcols[i % len(pcols)]:
                     price_box(sym, is_fund)
-        save_prices = st.form_submit_button("Save prices", type="primary")
 
-    if closed:
-        st.caption("No price needed (closed positions): " + ", ".join(closed))
-
-    if save_prices:
-        timestamp = cairo_now().isoformat(timespec="seconds")
-        changed = 0
-        for sym in stocks + held_funds:
-            new_price = st.session_state.get(f"price_{sym}")
-            if new_price and new_price != saved_prices.get(sym):
-                store.set_price(sym, new_price, timestamp)
-                changed += 1
-        if changed:
-            record_current_snapshot(timestamp[:10])
-            st.session_state["toast"] = f"Saved {changed} price(s)."
-            st.rerun()
-        else:
-            st.toast("No price changes to save.")
-
-    # --- indexes (manual benchmark levels, used by the Performance & Insights tabs) -------------
-    st.markdown("##### Indexes")
-    index_defs = [
-        (EGX30_CAPPED_SYMBOL, "EGX30 Capped", "index_egx30_capped"),
-        (EGX30_SYMBOL, "EGX30", "index_egx30"),
-    ]
-    with st.form("indexes_form", border=False):
+        st.markdown("##### Market Benchmarks")
         idx_cols = st.columns([1, 1, 2])
         for col, (isym, ilbl, ikey) in zip(idx_cols[:2], index_defs):
             with col:
@@ -1212,22 +1380,36 @@ def prices_tab(
                     value=float(saved_idx) if saved_idx else None, placeholder="0.00",
                     key=ikey, label_visibility="collapsed",
                 )
-                st.caption(freshness_label(saved_price_entries.get(isym, {}).get("updated_at")))
-        save_index = st.form_submit_button("Save indexes", type="primary")
-    st.caption("Enter index levels once a day (e.g. at the close); switch active benchmark on the Performance tab.")
-    if save_index:
-        ts_now = cairo_now().isoformat(timespec="seconds")
-        updated_lbls = []
+                st.caption(_move_caption(isym, False))
+
+        save_prices = st.form_submit_button("💾 Save all prices & indexes", type="primary")
+
+    st.caption(
+        "Update open stocks, fund NAVs, and benchmark levels in one click — today's Net Worth snapshot updates automatically."
+    )
+    if closed:
+        st.caption("No price needed (closed positions): " + ", ".join(closed))
+
+    if save_prices:
+        timestamp = cairo_now().isoformat(timespec="seconds")
+        updated_names: list[str] = []
+        for sym in stocks + held_funds:
+            new_price = st.session_state.get(f"price_{sym}")
+            if new_price and new_price != saved_prices.get(sym):
+                store.set_price(sym, new_price, timestamp)
+                updated_names.append(sym)
         for isym, ilbl, ikey in index_defs:
             level = st.session_state.get(ikey)
             if level and level != saved_prices.get(isym):
-                store.set_price(isym, level, ts_now)
-                updated_lbls.append(ilbl)
-        if updated_lbls:
-            st.session_state["toast"] = f"Saved {', '.join(updated_lbls)} level."
+                store.set_price(isym, level, timestamp)
+                updated_names.append(ilbl)
+        if updated_names:
+            record_current_snapshot(timestamp[:10])
+            preview = ", ".join(updated_names[:6]) + (f" (+{len(updated_names) - 6} more)" if len(updated_names) > 6 else "")
+            st.session_state["toast"] = f"Saved {len(updated_names)} update(s): {preview}."
             st.rerun()
         else:
-            st.toast("No index change to save.")
+            st.toast("No price or index changes to save.")
 
 
 # --- Transactions tab --------------------------------------------------------
@@ -1401,11 +1583,15 @@ with tab_prices:
         saved_prices, saved_price_entries,
     )
 
-with tab_txns:
-    txns_tab(list(reversed(all_txn_rows)))
-
-with tab_dividends:
-    dividends_tab(list(reversed(all_dividend_rows)))
+with tab_ledger:
+    sub_txns, sub_divs = st.tabs([
+        f"🧾 Transactions ({len(all_txn_rows)})",
+        f"💰 Dividends ({len(all_dividend_rows)})",
+    ])
+    with sub_txns:
+        txns_tab(list(reversed(all_txn_rows)))
+    with sub_divs:
+        dividends_tab(list(reversed(all_dividend_rows)))
 
 
 # --- Buy / Sell planner tab ----------------------------------------------------
@@ -1544,7 +1730,7 @@ def rebalance_view(held: dict, saved_prices: dict, funds) -> None:
     plan = ins.rebalance_plan(values, funds, sector_overrides, sector_limit, stock_limit)
     st.caption(
         f"Based on your limits: **{stock_limit:g}%** per stock and **{sector_limit:g}%** per sector "
-        "(change them on the Allocation tab). Trims assume the proceeds stay invested elsewhere in your "
+        "(change them under Insights → Allocation). Trims assume the proceeds stay invested elsewhere in your "
         "wallet. Values are at your saved prices, before fees."
     )
 
@@ -1875,7 +2061,7 @@ def dca_tab(positions, saved_prices: dict, funds) -> None:
         if share_after > limit_now:
             st.warning(
                 f"This would make **{sym}** **{share_after:.1f}%** of your wallet, above your "
-                f"{limit_now:g}% size limit (set on the Allocation tab)."
+                f"{limit_now:g}% size limit (set under Insights → Allocation)."
             )
 
         # Sector concentration: same valuation as above (others as-is, this stock at the DCA price).
@@ -2388,8 +2574,12 @@ def heatmap_tab(positions) -> None:
         )
 
 
-with tab_heatmap:
-    heatmap_tab(positions)
+with tab_insights:
+    ins_alloc, ins_map = st.tabs(["🥧 Allocation & Drawdown", "🗺️ Market Map & Period Returns"])
+    with ins_alloc:
+        allocation_tab(positions)
+    with ins_map:
+        heatmap_tab(positions)
 
 
 # --- Net Worth tab --------------------------------------------------------------
