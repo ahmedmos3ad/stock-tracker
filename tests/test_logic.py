@@ -311,11 +311,23 @@ class CurveAndBenchmarkTests(unittest.TestCase):
 
 class HistoryParsingTests(unittest.TestCase):
     def test_codes(self):
-        from tracker.history import EGX30_SYMBOL, eodhd_code
+        from tracker.history import (
+            BENCHMARKS,
+            EGX30_CAPPED_SYMBOL,
+            EGX30_SYMBOL,
+            benchmark_label,
+            eodhd_code,
+        )
 
         self.assertEqual(eodhd_code("comi"), "COMI.EGX")
         self.assertEqual(eodhd_code("COMI.CA"), "COMI.EGX")
         self.assertEqual(eodhd_code(EGX30_SYMBOL), "EGX30.INDX")
+        self.assertEqual(eodhd_code(EGX30_CAPPED_SYMBOL), "EGX30CAPPED.INDX")
+        self.assertEqual(benchmark_label(EGX30_CAPPED_SYMBOL), "EGX30 Capped")
+        self.assertEqual(benchmark_label(EGX30_SYMBOL), "EGX30")
+        self.assertEqual(benchmark_label("UNKNOWN"), "EGX30")
+        self.assertIn(EGX30_CAPPED_SYMBOL, BENCHMARKS)
+        self.assertIn(EGX30_SYMBOL, BENCHMARKS)
 
     def test_parse_eod_uses_raw_close_and_skips_bad_rows(self):
         from tracker.history import parse_eod

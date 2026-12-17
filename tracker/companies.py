@@ -120,6 +120,7 @@ _NAMES: dict[str, str] = {
     "BQDC": "Banque du Caire",
     "EEPM": "Egypt Education Platform",
     "OCAP": "O G Capital for Investments (SPAC)",
+    "MLIC": "Misr Life Insurance",
 }
 
 # Verified company websites for logo lookup. Symbols absent here render an
@@ -210,6 +211,7 @@ _SECTORS: dict[str, str] = {
     "ORAS": "Construction", "ARCC": "Building Materials",
     "EFID": "Consumer", "JUFO": "Consumer", "EAST": "Consumer",
     "HRHO": "Financial Services", "BTFH": "Financial Services", "CCAP": "Financial Services",
+    "MLIC": "Financial Services", "MOIN": "Financial Services", "CNFN": "Financial Services",
     "CLHO": "Healthcare", "ALCN": "Transport & Logistics", "SCTS": "Transport & Logistics",
 }
 

@@ -24,11 +24,12 @@ def card_html(
     last_updated: str,
     ccy: str = "EGP",
     index_history: list[tuple[str, float]] | None = None,
-    default_range: str = "1M",
+    default_range: str = "WTD",
+    benchmark_label: str = "EGX30",
 ) -> str:
     """``df``: daily rows indexed by datetime with ``value`` and ``contributed`` columns.
 
-    ``index_history``: [(iso date, close)] of the benchmark (EGX30). Each day also gets ``g``, the
+    ``index_history``: [(iso date, close)] of the benchmark (e.g. EGX30 Capped / EGX30). Each day also gets ``g``, the
     portfolio's chained time-weighted growth factor (deposits/withdrawals don't count as gains),
     and ``x``, the index level (carried forward over non-trading days), so the card can show
     "you vs the index" for any range and hovered day.
@@ -53,6 +54,7 @@ def card_html(
         .replace("__UPDATED__", json.dumps(last_updated))
         .replace("__CCY__", json.dumps(ccy))
         .replace("__RANGE__", json.dumps(default_range))
+        .replace("__BENCH__", json.dumps(benchmark_label))
         .replace("__HASIDX__", "true" if len(idx) >= 2 else "false")
     )
 
@@ -109,7 +111,7 @@ _TEMPLATE = r"""
 </div>
 <script>
 const D = __DATA__.map(p => ({...p, t: Date.parse(p.d + "T00:00:00Z"), r: p.v - p.c}));
-const HAS_IDX = __HASIDX__, CCY = __CCY__, GREEN = "#7ed957", RED = "#ff4d6a", PURPLE = "#8c8cff", BG = "#0e1117";
+const HAS_IDX = __HASIDX__, CCY = __CCY__, BENCH = __BENCH__, GREEN = "#7ed957", RED = "#ff4d6a", PURPLE = "#8c8cff", BG = "#0e1117";
 const RANGES = ["1D", "WTD", "1W", "1M", "6M", "1Y", "YTD", "All"];
 const RANGE_TIPS = {WTD: "EGX week-to-date (Sun–Thu, vs last week's close)", "1W": "Rolling 7 days"};
 let view = "returns", range = __RANGE__, hover = null, pts = [];
@@ -173,10 +175,10 @@ function setCompare(p, first) {
   let h = cmpHtml("You", me);
   if (p.x != null && first.x != null && HAS_IDX) {
     const ix = p.x / first.x - 1, diff = (me - ix) * 100;
-    h += cmpHtml("EGX30", ix) +
-         `<span>vs EGX30<b class="${diff >= 0 ? "up" : "down"}">${(diff >= 0 ? "+" : "\u2212") + Math.abs(diff).toFixed(2)} pp</b></span>`;
+    h += cmpHtml(BENCH, ix) +
+         `<span>vs ${BENCH}<b class="${diff >= 0 ? "up" : "down"}">${(diff >= 0 ? "+" : "\u2212") + Math.abs(diff).toFixed(2)} pp</b></span>`;
   } else {
-    h += `<span>EGX30: enter its level in the Prices tab on 2+ different days to compare</span>`;
+    h += `<span>${BENCH}: enter its level in the Prices tab on 2+ different days to compare</span>`;
   }
   $("cmp").innerHTML = h;
 }
@@ -278,9 +280,12 @@ ALPHA_HEIGHT = 520
 
 
 def alpha_card_html(
-    curve: list[dict], index_history: list[tuple[str, float]], default_range: str = "YTD"
+    curve: list[dict],
+    index_history: list[tuple[str, float]],
+    default_range: str = "WTD",
+    benchmark_label: str = "EGX30",
 ) -> str:
-    """Hover-able "You vs EGX30" card: your time-weighted return, the index, and the alpha between.
+    """Hover-able "You vs Benchmark" card: your time-weighted return, the index, and the alpha between.
 
     ``curve`` is ``performance.equity_curve`` output. Each day carries ``g`` (chained time-weighted
     growth, deposits aren't gains) and ``x`` (index level carried over non-trading days); the
@@ -302,8 +307,10 @@ def alpha_card_html(
         if k < 0:
             continue
         points.append({"d": r["date"], "g": round(g, 6), "x": idx[k][1]})
-    return _ALPHA_TEMPLATE.replace("__DATA__", json.dumps(points)).replace(
-        "__RANGE__", json.dumps(default_range)
+    return (
+        _ALPHA_TEMPLATE.replace("__DATA__", json.dumps(points))
+        .replace("__RANGE__", json.dumps(default_range))
+        .replace("__BENCH__", json.dumps(benchmark_label))
     )
 
 
@@ -337,7 +344,7 @@ _ALPHA_TEMPLATE = r"""
     <div><div class="lbl" id="lbl"></div><div class="big" id="big"></div></div>
     <div class="side">
       <div><span class="dot" style="background:#7ed957"></span><span class="lbl">You</span><b id="sy"></b></div>
-      <div><span class="dot" style="background:#9aa0a6"></span><span class="lbl">EGX30</span><b id="sx"></b></div>
+      <div><span class="dot" style="background:#9aa0a6"></span><span class="lbl" id="ixLbl">EGX30</span><b id="sx"></b></div>
     </div>
   </div>
   <div id="plot"><svg id="svg"></svg><div id="tip"></div></div>
@@ -345,7 +352,7 @@ _ALPHA_TEMPLATE = r"""
 </div>
 <script>
 const D = __DATA__.map(p => ({...p, t: Date.parse(p.d + "T00:00:00Z")}));
-const GREEN = "#7ed957", RED = "#ff4d6a", GREY = "#9aa0a6", GOLD = "#f1c40f", BG = "#0e1117";
+const BENCH = __BENCH__, GREEN = "#7ed957", RED = "#ff4d6a", GREY = "#9aa0a6", GOLD = "#f1c40f", BG = "#0e1117";
 const RANGES = ["WTD", "1W", "1M", "3M", "6M", "YTD", "All"];
 const RANGE_TIPS = {WTD: "EGX week-to-date (Sun–Thu, vs last week's close)", "1W": "Rolling 7 days"};
 let range = __RANGE__, hover = null, pts = [];
@@ -379,7 +386,8 @@ function path(xy) { return xy.map((p, i) => (i ? "L" : "M") + p[0] + "," + p[1])
 function setHeader() {
   if (!pts.length) return;
   const p = pts[hover === null ? pts.length - 1 : hover];
-  $("lbl").textContent = "Alpha vs EGX30" + (hover === null ? " (since " + fmtDate(pts[0].t) + ")" : " on " + fmtDate(p.t));
+  $("ixLbl").textContent = BENCH;
+  $("lbl").textContent = "Alpha vs " + BENCH + (hover === null ? " (since " + fmtDate(pts[0].t) + ")" : " on " + fmtDate(p.t));
   $("big").innerHTML = `<span class="${cls(p.a)}">${sgn(p.a)} pp</span>`;
   $("sy").innerHTML = `<span class="${cls(p.me)}">${sgn(p.me)}%</span>`;
   $("sx").innerHTML = `<span class="${cls(p.ix)}">${sgn(p.ix)}%</span>`;
@@ -430,7 +438,7 @@ function render() {
   if (hover !== null) {
     const p = pts[hover], tip = $("tip"), x = X(p.t);
     const row = (l, c, v, u) => `<div class="row"><span><span class="dot" style="background:${c}"></span>${l}</span><b class="${cls(v)}">${sgn(v)}${u}</b></div>`;
-    tip.innerHTML = `<div class="t">${fmtDate(p.t)}</div>` + row("You", GREEN, p.me, "%") + row("EGX30", GREY, p.ix, "%") + row("Alpha", GOLD, p.a, " pp");
+    tip.innerHTML = `<div class="t">${fmtDate(p.t)}</div>` + row("You", GREEN, p.me, "%") + row(BENCH, GREY, p.ix, "%") + row("Alpha", GOLD, p.a, " pp");
     tip.style.display = "block";
     const w = tip.offsetWidth;
     tip.style.left = (x + 14 + w > W ? x - 14 - w : x + 14) + "px";

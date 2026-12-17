@@ -22,7 +22,9 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 import tracker.chart as _chart_mod
+import tracker.companies as _comp_mod
 import tracker.db as _db_mod
+import tracker.history as _hist_mod
 import tracker.insights as _ins_mod
 import tracker.market as _mkt_mod
 import tracker.networth as _nw_mod
@@ -30,6 +32,8 @@ import tracker.nw_insights as _nwi_mod
 import tracker.zakat as _zk_mod
 
 _saved_defaults = _db_mod.Store.__init__.__defaults__
+importlib.reload(_comp_mod)
+importlib.reload(_hist_mod)
 importlib.reload(_chart_mod)
 importlib.reload(_ins_mod)
 importlib.reload(_nw_mod)
@@ -52,7 +56,14 @@ from tracker.calculator import (
     simulate_sell,
 )
 from tracker.chart import ALPHA_HEIGHT, HEIGHT as CARD_HEIGHT, alpha_card_html, card_html
-from tracker.history import EGX30_SYMBOL, fetch_history
+from tracker.history import (
+    BENCHMARKS,
+    EGX30_CAPPED_SYMBOL,
+    EGX30_SYMBOL,
+    SETTING_BENCHMARK,
+    benchmark_label,
+    fetch_history,
+)
 from tracker.networth import (
     CAT_CASH,
     CAT_CD,
@@ -441,6 +452,14 @@ def setting_opt(key: str) -> float | None:
         return float(app_settings[key])
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def active_benchmark() -> tuple[str, str]:
+    """Return ``(symbol, display_label)`` for the user's selected market benchmark."""
+    sym = str(st.session_state.get("perf_bench") or app_settings.get(SETTING_BENCHMARK) or EGX30_CAPPED_SYMBOL)
+    if sym not in BENCHMARKS:
+        sym = EGX30_CAPPED_SYMBOL
+    return sym, benchmark_label(sym)
 
 
 def live_funds() -> set:
@@ -961,13 +980,14 @@ def drawdown_view(held) -> None:
                 "Vs break-even %": (p.breakeven_pct * 100) if p.breakeven_pct is not None else None,
             }
         )
-    ix = ins.drawdown_stats(price_history.get(EGX30_SYMBOL, []), saved_prices.get(EGX30_SYMBOL))
+    bench_sym, bench_lbl = active_benchmark()
+    ix = ins.drawdown_stats(price_history.get(bench_sym, []), saved_prices.get(bench_sym))
     if not rows:
         st.info("No saved price history yet. Use **Backfill price history** on the Performance tab.")
         return
     if ix:
         c1, c2 = st.columns(2)
-        c1.metric("EGX30 from its high", f"{ix['from_high_pct']:+.1f}%", f"{ix['days_since_high']} days ago", delta_color="off")
+        c1.metric(f"{bench_lbl} from its high", f"{ix['from_high_pct']:+.1f}%", f"{ix['days_since_high']} days ago", delta_color="off")
         worst = min(rows, key=lambda r: r["From high %"])
         c2.metric("Deepest holding", f"{worst['Symbol']} {worst['From high %']:+.1f}%", delta_color="off")
     df = pd.DataFrame(rows).sort_values("From high %")
@@ -1175,26 +1195,36 @@ def prices_tab(
         else:
             st.toast("No price changes to save.")
 
-    # --- indexes (manual benchmark level, used by the Performance tab comparison) -------------
+    # --- indexes (manual benchmark levels, used by the Performance & Insights tabs) -------------
     st.markdown("##### Indexes")
+    index_defs = [
+        (EGX30_CAPPED_SYMBOL, "EGX30 Capped", "index_egx30_capped"),
+        (EGX30_SYMBOL, "EGX30", "index_egx30"),
+    ]
     with st.form("indexes_form", border=False):
-        idx_col, _ = st.columns([1, 3])
-        with idx_col:
-            st.markdown("**EGX30**  ·  index level")
-            saved_idx = saved_prices.get(EGX30_SYMBOL)
-            st.number_input(
-                "EGX30 level", min_value=0.0, step=0.01, format="%.2f",
-                value=float(saved_idx) if saved_idx else None, placeholder="0.00",
-                key="index_egx30", label_visibility="collapsed",
-            )
-            st.caption(freshness_label(saved_price_entries.get(EGX30_SYMBOL, {}).get("updated_at")))
-        save_index = st.form_submit_button("Save index", type="primary")
-    st.caption("Enter the level once a day (e.g. at the close); the Performance tab compares you against it.")
+        idx_cols = st.columns([1, 1, 2])
+        for col, (isym, ilbl, ikey) in zip(idx_cols[:2], index_defs):
+            with col:
+                st.markdown(f"**{ilbl}**  ·  index level")
+                saved_idx = saved_prices.get(isym)
+                st.number_input(
+                    f"{ilbl} level", min_value=0.0, step=0.01, format="%.2f",
+                    value=float(saved_idx) if saved_idx else None, placeholder="0.00",
+                    key=ikey, label_visibility="collapsed",
+                )
+                st.caption(freshness_label(saved_price_entries.get(isym, {}).get("updated_at")))
+        save_index = st.form_submit_button("Save indexes", type="primary")
+    st.caption("Enter index levels once a day (e.g. at the close); switch active benchmark on the Performance tab.")
     if save_index:
-        level = st.session_state.get("index_egx30")
-        if level and level != saved_prices.get(EGX30_SYMBOL):
-            store.set_price(EGX30_SYMBOL, level, cairo_now().isoformat(timespec="seconds"))
-            st.session_state["toast"] = "Saved EGX30 level."
+        ts_now = cairo_now().isoformat(timespec="seconds")
+        updated_lbls = []
+        for isym, ilbl, ikey in index_defs:
+            level = st.session_state.get(ikey)
+            if level and level != saved_prices.get(isym):
+                store.set_price(isym, level, ts_now)
+                updated_lbls.append(ilbl)
+        if updated_lbls:
+            st.session_state["toast"] = f"Saved {', '.join(updated_lbls)} level."
             st.rerun()
         else:
             st.toast("No index change to save.")
@@ -1940,17 +1970,17 @@ def _yr(x: float | None) -> str:
     return ">+999%" if x > 9.99 else f"{x * 100:+.1f}%"
 
 
-def _alpha_section(curve: list[dict], index_points: list, today: str) -> None:
-    """Cumulative alpha vs EGX30 (time-weighted, so deposits don't count as gains)."""
-    st.subheader("Alpha vs EGX30")
+def _alpha_section(curve: list[dict], index_points: list, today: str, bench_lbl: str = "EGX30") -> None:
+    """Cumulative alpha vs the chosen benchmark (time-weighted, so deposits don't count as gains)."""
+    st.subheader(f"Alpha vs {bench_lbl}")
     if not index_points:
-        st.info("Backfill price history (EGX30 included) to see alpha.")
+        st.info(f"Backfill price history ({bench_lbl} included) to see alpha.")
         return
-    components.html(alpha_card_html(curve, index_points), height=ALPHA_HEIGHT)
+    components.html(alpha_card_html(curve, index_points, benchmark_label=bench_lbl), height=ALPHA_HEIGHT)
     st.caption(
         "Hover for any day; ranges are rebased to zero at their start. Time-weighted, so deposits and "
         "withdrawals aren't counted as gains. Alpha = your return minus the index's; above zero means you're "
-        "beating EGX30. Days before your saved price history starts use your last trade price, so early "
+        f"beating {bench_lbl}. Days before your saved price history starts use your last trade price, so early "
         "figures are approximate."
     )
 
@@ -2022,11 +2052,26 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
     profit = sum(a for _, a in flows) + value_now
     port_x = perf.xirr_with_terminal(flows, value_now, today)
 
-    head, rate_col, btn_col = st.columns([3, 1.2, 1.4], vertical_alignment="bottom")
+    head, bench_col, rate_col, btn_col = st.columns([2.3, 1.2, 1.1, 1.3], vertical_alignment="bottom")
     head.caption(
         "Time-aware performance: XIRR weighs *when* each EGP went in or out, so it's comparable "
         "with a benchmark. Dividends and sale proceeds count as money back."
     )
+    bench_opts = list(BENCHMARKS.keys())
+    saved_bench = str(app_settings.get(SETTING_BENCHMARK) or EGX30_CAPPED_SYMBOL)
+    if saved_bench not in BENCHMARKS:
+        saved_bench = EGX30_CAPPED_SYMBOL
+    bench_sym = bench_col.selectbox(
+        "Benchmark",
+        options=bench_opts,
+        index=bench_opts.index(saved_bench),
+        format_func=benchmark_label,
+        key="perf_bench",
+        on_change=_save_setting,
+        args=("perf_bench", SETTING_BENCHMARK),
+        help="EGX30 Capped limits any single stock to 15% (matching mutual fund & diversified portfolio weights); EGX30 is uncapped (~30% CIB).",
+    )
+    bench_lbl = benchmark_label(bench_sym)
     rate = rate_col.number_input(
         "Deposit / T-bill rate (% / yr)", min_value=0.0, max_value=200.0,
         value=setting_float("deposit_rate", 25.0), step=0.5, key="perf_rate",
@@ -2034,14 +2079,15 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
         help="Used for the 'same cash in a deposit' comparison. Saved automatically.",
     )
     eodhd_key = (st.session_state.get("tab_eodhd_api_key") or os.getenv("EODHD_API_KEY", "")).strip()
-    syms = stock_symbols(held_symbols, fund_symbols) + [EGX30_SYMBOL]
+    eodhd_syms = stock_symbols(held_symbols, fund_symbols) + [EGX30_SYMBOL]
+    syms = eodhd_syms + [EGX30_CAPPED_SYMBOL]
     if btn_col.button(
         "⬇️ Backfill price history", use_container_width=True, disabled=not eodhd_key,
-        help=f"Downloads daily closes from EODHD: {len(syms)} API calls (one per stock + EGX30). "
+        help=f"Downloads daily closes ({len(eodhd_syms)} EODHD API calls for stocks + EGX30, plus EGX30 Capped from TradingView). "
         "The free plan allows 20 calls/day, shared with the price sync. "
         "Uses the key from the Prices tab." if eodhd_key else "Add your EODHD API key on the Prices tab first.",
     ):
-        syms = stock_symbols(syms, live_funds())  # re-check against the DB, not the page's copy
+        syms = stock_symbols(eodhd_syms, live_funds()) + [EGX30_CAPPED_SYMBOL]
         with st.status(f"Downloading history for {len(syms)} symbols…", expanded=False) as status:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 results = list(pool.map(lambda s: (s, _fetch_hist(s, first, eodhd_key)), syms))
@@ -2058,7 +2104,7 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
         st.session_state["toast"] = msg
         st.rerun()
 
-    idx_hist = history.get(EGX30_SYMBOL, [])
+    idx_hist = curve_history.get(bench_sym, [])
     idx = perf.index_equivalent(flows, idx_hist, today) if idx_hist else None
     dep = perf.deposit_equivalent(flows, rate / 100.0, today)
 
@@ -2067,12 +2113,12 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
     m2.metric("Total profit", money(profit), help="Realized + unrealized + dividends.")
     if idx and idx["xirr"] is not None and port_x is not None:
         m3.metric(
-            "You vs EGX30", f"{(port_x - idx['xirr']) * 100:+.1f} pp",
-            f"EGX30: {_yr(idx['xirr'])} / yr", delta_color="off",
+            f"You vs {bench_lbl}", f"{(port_x - idx['xirr']) * 100:+.1f} pp",
+            f"{bench_lbl}: {_yr(idx['xirr'])} / yr", delta_color="off",
             help="Same cash flows, same dates, invested in the index instead.",
         )
     else:
-        m3.metric("You vs EGX30", "—", "backfill history", delta_color="off")
+        m3.metric(f"You vs {bench_lbl}", "—", "backfill history", delta_color="off")
     if dep and port_x is not None:
         m4.metric(
             "You vs deposit", f"{(port_x - dep['xirr']) * 100:+.1f} pp",
@@ -2084,10 +2130,10 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
     if days < 90:
         st.caption("⚠️ Under 90 days of history: annualised figures swing wildly and shouldn't be trusted yet.")
     if idx and idx_hist and idx_hist[0][0] > first:
-        st.caption(f"⚠️ EGX30 history starts {idx_hist[0][0]}, after your first trade ({first}); the benchmark is approximate.")
+        st.caption(f"⚠️ {bench_lbl} history starts {idx_hist[0][0]}, after your first trade ({first}); the benchmark is approximate.")
     if idx:
         st.markdown(
-            f"**Same cash in EGX30** would be worth **{money(idx['value'])}** today vs your holdings at "
+            f"**Same cash in {bench_lbl}** would be worth **{money(idx['value'])}** today vs your holdings at "
             f"**{money(value_now)}** (**{value_now - idx['value']:+,.0f} {CCY}**). "
             f"**Same cash in a {rate:g}% deposit:** {money(dep['value'])} "
             f"(**{value_now - dep['value']:+,.0f} {CCY}**)."
@@ -2100,10 +2146,16 @@ def perf_tab(positions, adj_txns, dividends, history, price_entries) -> None:
     df = df.set_index("date")
     stamps = [str(e["updated_at"])[:10] for e in price_entries.values() if e.get("updated_at")]
     components.html(
-        card_html(df, max(stamps) if stamps else today, CCY, index_history=curve_history.get(EGX30_SYMBOL)),
+        card_html(
+            df,
+            max(stamps) if stamps else today,
+            CCY,
+            index_history=curve_history.get(bench_sym),
+            benchmark_label=bench_lbl,
+        ),
         height=CARD_HEIGHT,
     )
-    _alpha_section(curve, curve_history.get(EGX30_SYMBOL, []), today)
+    _alpha_section(curve, curve_history.get(bench_sym, []), today, bench_lbl)
     _profit_cushion_section(positions, profit)
 
     priced_days = len({d for s in held_symbols for d, _ in history.get(s, [])})
@@ -2282,11 +2334,12 @@ def heatmap_tab(positions) -> None:
         else:
             tot = sum(r["value"] for r in have) or 1.0
             wavg = sum(r["chg"] * r["value"] for r in have) / tot
-            ix = ins.period_return(price_history.get(EGX30_SYMBOL, []), saved_prices.get(EGX30_SYMBOL), cairo_today(), period)
+            bench_sym, bench_lbl = active_benchmark()
+            ix = ins.period_return(price_history.get(bench_sym, []), saved_prices.get(bench_sym), cairo_today(), period)
             best, worst = max(have, key=lambda r: r["chg"]), min(have, key=lambda r: r["chg"])
             m1, m2, m3, m4 = st.columns(4)
             m1.metric(f"Your stocks ({period})", f"{wavg:+.2f}%", help="Value-weighted average of the tiles below.")
-            m2.metric("EGX30", f"{ix:+.2f}%" if ix is not None else "—", delta_color="off")
+            m2.metric(bench_lbl, f"{ix:+.2f}%" if ix is not None else "—", delta_color="off")
             m3.metric("Best", f"{best['symbol']} {best['chg']:+.2f}%", delta_color="off")
             m4.metric("Worst", f"{worst['symbol']} {worst['chg']:+.2f}%", delta_color="off")
             st.markdown(treemap_html(have, size_by, scale), unsafe_allow_html=True)
